@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="bg">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b0f17" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.json" />
+    <title>ARMODD × Gemini Live</title>
+  </head>
+  <body>
+    <main class="app">
+      <header class="topbar">
+        <div>
+          <h1>ARMODD × Gemini</h1>
+          <p class="subtitle">HeyCyan BLE + Gemini 4 Live</p>
+        </div>
+        <div class="badges">
+          <span id="ble-badge" class="badge off">BLE: Изкл.</span>
+          <span id="battery-badge" class="badge hidden">--%</span>
+          <span id="live-badge" class="badge off">AI: Изкл.</span>
+        </div>
+      </header>
+
+      <section id="bluefy-banner" class="card warn hidden">
+        <strong>Отвори в Bluefy (App Store) за Bluetooth контрол.</strong>
+        <p>Safari на iOS блокира Web Bluetooth. В Safari работи само гласовият Gemini Live през Bluetooth аудио.</p>
+        <button id="copy-url-btn" class="btn secondary small" type="button">Копирай линка за Bluefy</button>
+      </section>
+
+      <section class="card">
+        <details id="settings-details" open>
+          <summary>Настройки (Gemini API ключ)</summary>
+          <div class="field">
+            <label for="api-key-input">Gemini API ключ (пази се само локално на телефона)</label>
+            <div class="row">
+              <input
+                id="api-key-input"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="AIza..."
+              />
+              <button id="save-key-btn" class="btn primary small" type="button">Запази</button>
+            </div>
+            <p class="hint">
+              Вземи ключ от
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer"
+                >aistudio.google.com/apikey</a
+              >
+            </p>
+          </div>
+          <div class="row two-col">
+            <div class="field">
+              <label for="voice-select">Глас</label>
+              <select id="voice-select"></select>
+            </div>
+            <div class="field">
+              <label for="auto-btn-toggle">AI бутон на очилата</label>
+              <label class="toggle">
+                <input id="auto-btn-toggle" type="checkbox" checked />
+                <span>Авто снимка → Gemini</span>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="sys-prompt-input">Инструкции за Gemini</label>
+            <textarea id="sys-prompt-input" rows="2"></textarea>
+          </div>
+        </details>
+      </section>
+
+      <section class="card controls">
+        <div class="row">
+          <button id="ble-btn" class="btn primary" type="button">Свържи очилата (BLE)</button>
+          <button id="live-btn" class="btn accent" type="button">Стартирай Gemini Live</button>
+        </div>
+
+        <div class="row">
+          <button id="ai-photo-btn" class="btn secondary" type="button" disabled>
+            Снимай от очилата → Gemini
+          </button>
+          <button id="mute-btn" class="btn secondary small hidden" type="button">Заглуши</button>
+        </div>
+
+        <div class="quick-grid">
+          <button id="photo-btn" class="btn ghost" type="button" disabled>Снимка</button>
+          <button id="video-start-btn" class="btn ghost" type="button" disabled>Видео ▶</button>
+          <button id="video-stop-btn" class="btn ghost" type="button" disabled>Видео ⏹</button>
+          <button id="find-btn" class="btn ghost" type="button" disabled>Намери</button>
+          <button id="batt-btn" class="btn ghost" type="button" disabled>Батерия</button>
+          <label class="btn ghost file-btn">
+            Тест снимка
+            <input id="fallback-photo-input" type="file" accept="image/*" capture="environment" hidden />
+          </label>
+        </div>
+      </section>
+
+      <section id="photo-card" class="card hidden">
+        <div class="section-head">
+          <h2>Последна снимка</h2>
+          <span id="photo-meta" class="hint"></span>
+        </div>
+        <img id="preview-img" alt="Последна снимка от очилата" />
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Разговор с Gemini</h2>
+          <button id="clear-chat-btn" class="btn ghost small" type="button">Изчисти</button>
+        </div>
+        <div id="transcript" class="transcript">
+          <p class="empty">Свържи очилата и стартирай Gemini Live или снимай.</p>
+        </div>
+        <form id="text-form" class="row">
+          <input
+            id="text-input"
+            type="text"
+            placeholder="Напиши въпрос към Gemini (или говори)..."
+            autocomplete="off"
+          />
+          <button class="btn primary small" type="submit">Прати</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <details>
+          <summary>BLE Диагностика (лог)</summary>
+          <pre id="ble-log" class="log"></pre>
+          <button id="copy-log-btn" class="btn ghost small" type="button">Копирай лога</button>
+        </details>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
