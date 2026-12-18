@@ -5,11 +5,13 @@ import {
   GeminiLiveBridge,
   PRESET_VOICES,
   askGeminiVision,
+  fetchLiveEphemeralToken,
 } from './gemini';
 
-const STORAGE_KEY_API = 'armodd_gemini_api_key';
+const STORAGE_KEY_PIN = 'armodd_app_pin';
 const STORAGE_KEY_VOICE = 'armodd_gemini_voice';
 const STORAGE_KEY_PROMPT = 'armodd_gemini_sys_prompt';
+const STORAGE_KEY_SILENT = 'armodd_silent_reply';
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -23,10 +25,11 @@ const liveBadge = $<HTMLSpanElement>('live-badge');
 const bluefyBanner = $<HTMLElement>('bluefy-banner');
 const copyUrlBtn = $<HTMLButtonElement>('copy-url-btn');
 const settingsDetails = $<HTMLDetailsElement>('settings-details');
-const apiKeyInput = $<HTMLInputElement>('api-key-input');
-const saveKeyBtn = $<HTMLButtonElement>('save-key-btn');
+const pinInput = $<HTMLInputElement>('pin-input');
+const savePinBtn = $<HTMLButtonElement>('save-pin-btn');
 const voiceSelect = $<HTMLSelectElement>('voice-select');
 const autoBtnToggle = $<HTMLInputElement>('auto-btn-toggle');
+const silentReplyToggle = $<HTMLInputElement>('silent-reply-toggle');
 const sysPromptInput = $<HTMLTextAreaElement>('sys-prompt-input');
 
 const bleBtn = $<HTMLButtonElement>('ble-btn');
@@ -93,14 +96,14 @@ function showPhoto(jpegBytes: Uint8Array, sourceLabel: string): void {
   photoCard.classList.remove('hidden');
 }
 
-function getApiKey(): string {
-  const key = apiKeyInput.value.trim();
-  if (!key) {
+function getAppPin(): string {
+  const pin = pinInput.value.trim();
+  if (!pin) {
     settingsDetails.open = true;
-    apiKeyInput.focus();
-    throw new Error('Първо въведи Gemini API ключ в Настройки.');
+    pinInput.focus();
+    throw new Error('Първо въведи твоя APP_PIN в Настройки.');
   }
-  return key;
+  return pin;
 }
 
 function setBleControlsEnabled(enabled: boolean): void {
@@ -154,28 +157,32 @@ const ble = new HeyCyanBleClient({
 });
 
 async function sendPhotoToGemini(jpegBytes: Uint8Array, prompt?: string): Promise<void> {
-  const apiKey = getApiKey();
+  const appPin = getAppPin();
   const finalPrompt = prompt?.trim() || 'Какво виждаш на снимката от очилата? Отговори кратко.';
+  const silentAppOnly = silentReplyToggle.checked;
 
-  if (live.isActive) {
+  // When voice Live is active AND silent app-only mode is OFF, stream frame into voice session.
+  if (live.isActive && !silentAppOnly) {
     live.sendImageFrame(jpegBytes, finalPrompt);
     appendMessage('system', 'Снимката е пратена към Gemini 4 Live.');
     return;
   }
 
-  // One-shot Gemini 4 Hydrogen vision when Live voice is off.
+  // Direct text answer straight into the app via Vercel /api/vision (no voice spoken aloud when silent is ON).
   appendMessage('user', `[Снимка] ${finalPrompt}`);
   liveBadge.textContent = 'AI: Мисли...';
   liveBadge.className = 'badge busy';
   try {
     const answer = await askGeminiVision(
-      apiKey,
+      appPin,
       jpegBytes,
       finalPrompt,
       sysPromptInput.value.trim()
     );
     appendMessage('gemini', answer);
-    speakTextFallback(answer);
+    if (!silentAppOnly) {
+      speakTextFallback(answer);
+    }
   } finally {
     liveBadge.textContent = live.isActive ? 'AI: Live' : 'AI: Изкл.';
     liveBadge.className = `badge ${live.isActive ? 'on' : 'off'}`;
@@ -205,6 +212,9 @@ async function handleAiPhotoFromGlasses(triggerLabel: string): Promise<void> {
 
 // ── Init UI state ─────────────────────────────────────────────────────────────
 
+// Clean up any legacy raw API key stored before Vercel server migration.
+localStorage.removeItem('armodd_gemini_api_key');
+
 for (const v of PRESET_VOICES) {
   const opt = document.createElement('option');
   opt.value = v;
@@ -212,13 +222,15 @@ for (const v of PRESET_VOICES) {
   voiceSelect.appendChild(opt);
 }
 
-const savedKey = localStorage.getItem(STORAGE_KEY_API) || '';
-if (savedKey) {
-  apiKeyInput.value = savedKey;
+const savedPin = localStorage.getItem(STORAGE_KEY_PIN) || '';
+if (savedPin) {
+  pinInput.value = savedPin;
   settingsDetails.open = false;
 }
 voiceSelect.value = localStorage.getItem(STORAGE_KEY_VOICE) || 'Kore';
 sysPromptInput.value = localStorage.getItem(STORAGE_KEY_PROMPT) || DEFAULT_SYSTEM_INSTRUCTION;
+const savedSilent = localStorage.getItem(STORAGE_KEY_SILENT);
+silentReplyToggle.checked = savedSilent === null ? true : savedSilent === '1';
 
 if (!isWebBluetoothAvailable()) {
   bluefyBanner.classList.remove('hidden');
@@ -228,20 +240,24 @@ if (!isWebBluetoothAvailable()) {
 
 // ── Event handlers ────────────────────────────────────────────────────────────
 
-saveKeyBtn.addEventListener('click', () => {
-  const key = apiKeyInput.value.trim();
-  if (key) {
-    localStorage.setItem(STORAGE_KEY_API, key);
+savePinBtn.addEventListener('click', () => {
+  const pin = pinInput.value.trim();
+  if (pin) {
+    localStorage.setItem(STORAGE_KEY_PIN, pin);
     settingsDetails.open = false;
-    appendMessage('system', 'API ключът е запазен локално на това устройство.');
+    appendMessage('system', 'PIN кодът е запазен локално на телефона.');
   } else {
-    localStorage.removeItem(STORAGE_KEY_API);
-    appendMessage('system', 'API ключът е изтрит.');
+    localStorage.removeItem(STORAGE_KEY_PIN);
+    appendMessage('system', 'PIN кодът е изтрит.');
   }
 });
 
 voiceSelect.addEventListener('change', () => {
   localStorage.setItem(STORAGE_KEY_VOICE, voiceSelect.value);
+});
+
+silentReplyToggle.addEventListener('change', () => {
+  localStorage.setItem(STORAGE_KEY_SILENT, silentReplyToggle.checked ? '1' : '0');
 });
 
 sysPromptInput.addEventListener('change', () => {
@@ -285,10 +301,13 @@ liveBtn.addEventListener('click', async () => {
     return;
   }
   try {
-    const apiKey = getApiKey();
+    const appPin = getAppPin();
     liveBtn.disabled = true;
+    liveBadge.textContent = 'AI: Token...';
+    liveBadge.className = 'badge busy';
+    const ephemeralToken = await fetchLiveEphemeralToken(appPin);
     await live.start({
-      apiKey,
+      ephemeralToken,
       voice: voiceSelect.value,
       systemInstruction: sysPromptInput.value.trim() || DEFAULT_SYSTEM_INSTRUCTION,
       onLog: appendLog,
@@ -327,6 +346,8 @@ liveBtn.addEventListener('click', async () => {
     const message = err instanceof Error ? err.message : String(err);
     appendLog(`Gemini Live старт грешка: ${message}`);
     appendMessage('system', `Грешка: ${message}`);
+    liveBadge.textContent = 'AI: Изкл.';
+    liveBadge.className = 'badge off';
     liveBtn.disabled = false;
     liveBtn.textContent = 'Стартирай Gemini Live';
     liveBtn.className = 'btn accent';
@@ -394,10 +415,12 @@ textForm.addEventListener('submit', async (ev) => {
   textInput.value = '';
 
   try {
-    if (live.isActive) {
+    if (live.isActive && !silentReplyToggle.checked) {
       live.sendText(prompt);
     } else if (lastPhotoBytes) {
       await sendPhotoToGemini(lastPhotoBytes, prompt);
+    } else if (live.isActive) {
+      live.sendText(prompt);
     } else {
       appendMessage('system', 'Стартирай Gemini Live или първо снимай.');
     }

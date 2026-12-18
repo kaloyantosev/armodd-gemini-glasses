@@ -34,29 +34,26 @@
 
       <section class="card">
         <details id="settings-details" open>
-          <summary>Настройки (Gemini API ключ)</summary>
+          <summary>Настройки (PIN достъп)</summary>
           <div class="field">
-            <label for="api-key-input">Gemini API ключ (пази се само локално на телефона)</label>
+            <label for="pin-input">Личен PIN (`APP_PIN` от Vercel — ключът стои само на сървъра)</label>
             <div class="row">
               <input
-                id="api-key-input"
+                id="pin-input"
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="AIza..."
+                placeholder="Въведи твоя APP_PIN..."
               />
-              <button id="save-key-btn" class="btn primary small" type="button">Запази</button>
+              <button id="save-pin-btn" class="btn primary small" type="button">Запази</button>
             </div>
             <p class="hint">
-              Вземи ключ от
-              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer"
-                >aistudio.google.com/apikey</a
-              >
+              Истинският Gemini API ключ не напуска Vercel. За Live режим се издава 1-минутен еднократен token.
             </p>
           </div>
           <div class="row two-col">
             <div class="field">
-              <label for="voice-select">Глас</label>
+              <label for="voice-select">Глас (за Live)</label>
               <select id="voice-select"></select>
             </div>
             <div class="field">
@@ -66,6 +63,12 @@
                 <span>Авто снимка → Gemini</span>
               </label>
             </div>
+          </div>
+          <div class="field">
+            <label class="toggle">
+              <input id="silent-reply-toggle" type="checkbox" checked />
+              <span>Отговор само като текст в app-а (без глас от очилата)</span>
+            </label>
           </div>
           <div class="field">
             <label for="sys-prompt-input">Инструкции за Gemini</label>

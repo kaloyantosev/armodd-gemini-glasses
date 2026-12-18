@@ -12,7 +12,7 @@ export const DEFAULT_SYSTEM_INSTRUCTION =
   'Ти си гласов AI асистент в умни очила. Отговаряй кратко, ясно и директно на езика на потребителя (по подразбиране български). Когато получиш снимка от очилата, опиши най-важното в 1–3 кратки изречения, освен ако не ти поискат детайли.';
 
 export interface LiveSessionOptions {
-  apiKey: string;
+  ephemeralToken: string;
   voice: string;
   systemInstruction: string;
   onStatus: (state: 'connecting' | 'live' | 'closed', detail?: string) => void;
@@ -84,7 +84,7 @@ export class GeminiLiveBridge {
     });
 
     const ai = new GoogleGenAI({
-      apiKey: opts.apiKey.trim(),
+      apiKey: opts.ephemeralToken.trim(),
       httpOptions: { apiVersion: 'v1beta' },
     });
 
@@ -357,26 +357,41 @@ export class GeminiLiveBridge {
   }
 }
 
+export async function fetchLiveEphemeralToken(appPin: string): Promise<string> {
+  const res = await fetch('/api/live-token', {
+    method: 'POST',
+    headers: { 'x-app-pin': appPin.trim() },
+  });
+  const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+  if (!res.ok || !data.token) {
+    throw new Error(data.error || `Грешка от сървъра (${res.status}).`);
+  }
+  return data.token;
+}
+
 export async function askGeminiVision(
-  apiKey: string,
+  appPin: string,
   jpegBytes: Uint8Array,
   prompt: string,
   systemInstruction: string
 ): Promise<string> {
-  const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
-  const interaction = await ai.interactions.create({
-    model: VISION_MODEL,
-    system_instruction: systemInstruction || DEFAULT_SYSTEM_INSTRUCTION,
-    input: [
-      { type: 'text', text: prompt || 'Какво виждаш на тази снимка? Отговори кратко.' },
-      {
-        type: 'image',
-        data: bytesToBase64(jpegBytes),
-        mime_type: 'image/jpeg',
-      },
-    ],
+  const res = await fetch('/api/vision', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-app-pin': appPin.trim(),
+    },
+    body: JSON.stringify({
+      imageBase64: bytesToBase64(jpegBytes),
+      prompt: prompt || 'Какво виждаш на тази снимка? Отговори кратко.',
+      systemInstruction: systemInstruction || DEFAULT_SYSTEM_INSTRUCTION,
+    }),
   });
-  return interaction.output_text || 'Няма текстов отговор от Gemini.';
+  const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Грешка от сървъра (${res.status}).`);
+  }
+  return data.text || 'Няма текстов отговор от Gemini.';
 }
 
 function downsampleTo16k(input: Float32Array, inputRate: number): number[] {
