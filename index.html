@@ -78,17 +78,19 @@
       </section>
 
       <section class="card controls">
-        <div class="row">
-          <button id="ble-btn" class="btn primary" type="button">Свържи очилата (BLE)</button>
-          <button id="live-btn" class="btn accent" type="button">Стартирай Gemini Live</button>
-        </div>
+        <button id="ai-mode-btn" class="btn accent" type="button">
+          ⚡ Включи AI режим (Очила + Gemini)
+        </button>
 
         <div class="row">
-          <button id="ai-photo-btn" class="btn secondary" type="button" disabled>
-            Снимай от очилата → Gemini
-          </button>
+          <button id="ble-btn" class="btn primary small" type="button">Свържи BLE</button>
+          <button id="live-btn" class="btn secondary small" type="button">Gemini Live Глас</button>
           <button id="mute-btn" class="btn secondary small hidden" type="button">Заглуши</button>
         </div>
+
+        <button id="ai-photo-btn" class="btn primary" type="button" disabled>
+          Снимай от очилата → Gemini
+        </button>
 
         <div class="quick-grid">
           <button id="photo-btn" class="btn ghost" type="button" disabled>Снимка</button>

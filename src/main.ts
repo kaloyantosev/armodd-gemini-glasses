@@ -32,6 +32,7 @@ const autoBtnToggle = $<HTMLInputElement>('auto-btn-toggle');
 const silentReplyToggle = $<HTMLInputElement>('silent-reply-toggle');
 const sysPromptInput = $<HTMLTextAreaElement>('sys-prompt-input');
 
+const aiModeBtn = $<HTMLButtonElement>('ai-mode-btn');
 const bleBtn = $<HTMLButtonElement>('ble-btn');
 const liveBtn = $<HTMLButtonElement>('live-btn');
 const aiPhotoBtn = $<HTMLButtonElement>('ai-photo-btn');
@@ -129,17 +130,28 @@ function speakTextFallback(text: string): void {
 
 const live = new GeminiLiveBridge();
 
+function updateAiModeButton(): void {
+  const running = ble.connected && live.isActive;
+  aiModeBtn.textContent = running
+    ? '⏹ Спри AI режим'
+    : ble.connected
+      ? '⚡ Включи AI режим (Gemini Live)'
+      : '⚡ Включи AI режим (Очила + Gemini)';
+  aiModeBtn.className = `btn ${running ? 'danger' : 'accent'}`;
+}
+
 const ble = new HeyCyanBleClient({
   onLog: appendLog,
   onStatus: (connected, deviceName) => {
     bleBadge.textContent = connected ? `BLE: ${deviceName || 'ОК'}` : 'BLE: Изкл.';
     bleBadge.className = `badge ${connected ? 'on' : 'off'}`;
-    bleBtn.textContent = connected ? 'Разкачи очилата' : 'Свържи очилата (BLE)';
-    bleBtn.className = `btn ${connected ? 'danger' : 'primary'}`;
+    bleBtn.textContent = connected ? 'Разкачи BLE' : 'Свържи BLE';
+    bleBtn.className = `btn small ${connected ? 'danger' : 'primary'}`;
     if (!connected) {
       battBadge.classList.add('hidden');
     }
     setBleControlsEnabled(connected);
+    updateAiModeButton();
   },
   onBattery: ({ level, charging }) => {
     battBadge.textContent = `${charging ? '⚡' : '🔋'} ${level}%`;
@@ -148,7 +160,14 @@ const ble = new HeyCyanBleClient({
   },
   onAiButton: () => {
     if (autoBtnToggle.checked) {
-      void handleAiPhotoFromGlasses('Бутон на очилата');
+      // Physical AI button already snapped the photo — pull all 0xFD chunks directly.
+      void handleHardwareAiPhoto('Бутон на очилата');
+    }
+  },
+  onMicButton: (active) => {
+    if (active && !live.isActive && pinInput.value.trim()) {
+      appendMessage('system', 'Засечен гласов бутон на очилата — включвам Gemini Live...');
+      void startGeminiLiveSession();
     }
   },
   onWifiInfo: ({ ssid, password }) => {
@@ -195,14 +214,41 @@ async function handleAiPhotoFromGlasses(triggerLabel: string): Promise<void> {
   setBleControlsEnabled(true);
   aiPhotoBtn.textContent = 'Снимам по BLE...';
   try {
-    const jpeg = await ble.captureAiPhoto(0x02, 15000);
+    const jpeg = await ble.captureAiPhoto(0x02, (done, total) => {
+      aiPhotoBtn.textContent = `Свалям снимка ${done}/${total}...`;
+    });
     showPhoto(jpeg, triggerLabel);
+    aiPhotoBtn.textContent = 'Питам Gemini...';
     await sendPhotoToGemini(jpeg, textInput.value);
     textInput.value = '';
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     appendLog(`AI снимка грешка: ${message}`);
     appendMessage('system', `Грешка при AI снимка: ${message}`);
+  } finally {
+    busyAiPhoto = false;
+    aiPhotoBtn.textContent = 'Снимай от очилата → Gemini';
+    setBleControlsEnabled(ble.connected);
+  }
+}
+
+async function handleHardwareAiPhoto(triggerLabel: string): Promise<void> {
+  if (!ble.connected || busyAiPhoto) return;
+  busyAiPhoto = true;
+  setBleControlsEnabled(true);
+  aiPhotoBtn.textContent = 'Свалям снимка от бутона...';
+  try {
+    const jpeg = await ble.downloadThumbnail((done, total) => {
+      aiPhotoBtn.textContent = `Свалям снимка ${done}/${total}...`;
+    });
+    showPhoto(jpeg, triggerLabel);
+    aiPhotoBtn.textContent = 'Питам Gemini...';
+    await sendPhotoToGemini(jpeg, textInput.value);
+    textInput.value = '';
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    appendLog(`Бутон снимка грешка: ${message}`);
+    appendMessage('system', `Грешка при снимка от бутона: ${message}`);
   } finally {
     busyAiPhoto = false;
     aiPhotoBtn.textContent = 'Снимай от очилата → Gemini';
@@ -289,17 +335,14 @@ bleBtn.addEventListener('click', async () => {
     const message = err instanceof Error ? err.message : String(err);
     appendLog(`BLE грешка: ${message}`);
     appendMessage('system', `BLE грешка: ${message}`);
-    bleBtn.textContent = 'Свържи очилата (BLE)';
+    bleBtn.textContent = 'Свържи BLE';
   } finally {
     bleBtn.disabled = !isWebBluetoothAvailable();
   }
 });
 
-liveBtn.addEventListener('click', async () => {
-  if (live.isActive) {
-    live.stop();
-    return;
-  }
+async function startGeminiLiveSession(): Promise<void> {
+  if (live.isActive) return;
   try {
     const appPin = getAppPin();
     liveBtn.disabled = true;
@@ -319,8 +362,8 @@ liveBtn.addEventListener('click', async () => {
         } else if (state === 'live') {
           liveBadge.textContent = 'AI: Live';
           liveBadge.className = 'badge on';
-          liveBtn.textContent = 'Спри Gemini Live';
-          liveBtn.className = 'btn danger';
+          liveBtn.textContent = 'Спри Live';
+          liveBtn.className = 'btn danger small';
           liveBtn.disabled = false;
           muteBtn.classList.remove('hidden');
           muteBtn.textContent = 'Заглуши';
@@ -328,14 +371,15 @@ liveBtn.addEventListener('click', async () => {
         } else {
           liveBadge.textContent = 'AI: Изкл.';
           liveBadge.className = 'badge off';
-          liveBtn.textContent = 'Стартирай Gemini Live';
-          liveBtn.className = 'btn accent';
+          liveBtn.textContent = 'Gemini Live Глас';
+          liveBtn.className = 'btn secondary small';
           liveBtn.disabled = false;
           muteBtn.classList.add('hidden');
           if (detail && detail !== 'Спряно') {
             appendMessage('system', `Gemini Live спрян: ${detail}`);
           }
         }
+        updateAiModeButton();
       },
       onTranscript: (role, text) => appendMessage(role, text, true),
       onSpeakingChange: (speaking) => {
@@ -349,9 +393,45 @@ liveBtn.addEventListener('click', async () => {
     liveBadge.textContent = 'AI: Изкл.';
     liveBadge.className = 'badge off';
     liveBtn.disabled = false;
-    liveBtn.textContent = 'Стартирай Gemini Live';
-    liveBtn.className = 'btn accent';
+    liveBtn.textContent = 'Gemini Live Глас';
+    liveBtn.className = 'btn secondary small';
+    updateAiModeButton();
   }
+}
+
+aiModeBtn.addEventListener('click', async () => {
+  if (ble.connected && live.isActive) {
+    live.stop();
+    updateAiModeButton();
+    return;
+  }
+  aiModeBtn.disabled = true;
+  try {
+    getAppPin();
+    if (!ble.connected && isWebBluetoothAvailable()) {
+      aiModeBtn.textContent = 'Свързване на очилата...';
+      await ble.connect();
+    }
+    if (!live.isActive) {
+      aiModeBtn.textContent = 'Стартиране на Gemini Live...';
+      await startGeminiLiveSession();
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    appendLog(`AI режим грешка: ${message}`);
+    appendMessage('system', `AI режим грешка: ${message}`);
+  } finally {
+    aiModeBtn.disabled = false;
+    updateAiModeButton();
+  }
+});
+
+liveBtn.addEventListener('click', () => {
+  if (live.isActive) {
+    live.stop();
+    return;
+  }
+  void startGeminiLiveSession();
 });
 
 muteBtn.addEventListener('click', () => {

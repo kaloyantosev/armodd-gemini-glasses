@@ -196,17 +196,41 @@ export function parseWifiTransferPayload(payload: Uint8Array): WifiCredentials |
   };
 }
 
+export interface ThumbnailChunk {
+  status: number;
+  total: number;
+  index: number;
+  data: Uint8Array;
+}
+
+export function buildThumbnailChunkRequest(index: number): Uint8Array {
+  return new Uint8Array([0x01, index & 0xff, (index >>> 8) & 0xff]);
+}
+
+export function parseThumbnailChunk(payload: Uint8Array): ThumbnailChunk | null {
+  // Raw 0xBC frame has 6-byte header, so payload[0]=subData[6]=status,
+  // payload[1..2]=subData[7..8]=totalChunks (LE16), payload[3..4]=subData[9..10]=chunkIndex (LE16),
+  // payload[5..]=subData[11..]=pure JPEG chunk bytes.
+  if (payload.length < 5) return null;
+  const status = payload[0];
+  const total = payload[1] | (payload[2] << 8);
+  const index = payload[3] | (payload[4] << 8);
+  const data = payload.slice(5);
+  return { status, total, index, data };
+}
+
 export function parseNotifyEvent(payload: Uint8Array): GlassesNotifyEvent | null {
-  if (payload.length <= 6) return null;
-  const eventType = payload[6];
+  // CmdId.DATA_REPORTING (0x73) payload starts directly with the event type byte (subData[6] == payload[0]).
+  if (payload.length < 1) return null;
+  const eventType = payload[0];
   const ev: GlassesNotifyEvent = { eventType, raw: payload };
-  if (eventType === NotifyEvent.BATTERY && payload.length > 7) {
+  if (eventType === NotifyEvent.BATTERY && payload.length >= 2) {
     ev.battery = {
-      level: payload[7],
-      charging: payload.length > 8 ? payload[8] !== 0 : false,
+      level: payload[1],
+      charging: payload.length >= 3 ? payload[2] !== 0 : false,
     };
-  } else if (eventType === NotifyEvent.MICROPHONE && payload.length > 7) {
-    ev.micActive = payload[7] === 1;
+  } else if (eventType === NotifyEvent.MICROPHONE && payload.length >= 2) {
+    ev.micActive = payload[1] === 1;
   }
   return ev;
 }

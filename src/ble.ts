@@ -19,14 +19,17 @@ import {
   SERVICE_EXTRA,
   SERVICE_MAIN,
   SERVICE_QCSDK,
+  type ThumbnailChunk,
   type WifiCredentials,
   buildAiPhotoPayload,
   buildDeviceModePayload,
   buildPacket,
   buildSyncTimePayload,
+  buildThumbnailChunkRequest,
   extractJpegFromPayload,
   parseBatteryPayload,
   parseNotifyEvent,
+  parseThumbnailChunk,
   parseWifiTransferPayload,
   toHex,
 } from './protocol';
@@ -88,8 +91,21 @@ export interface BleCallbacks {
   onStatus: (connected: boolean, deviceName?: string) => void;
   onBattery: (info: BatteryInfo) => void;
   onAiButton: () => void;
+  onMicButton?: (active: boolean) => void;
   onWifiInfo: (creds: WifiCredentials) => void;
   onNotifyEvent?: (ev: GlassesNotifyEvent) => void;
+}
+
+interface ActiveThumbnailTransfer {
+  chunks: Uint8Array[];
+  expectedIndex: number;
+  totalCount: number;
+  retriesLeft: number;
+  stallTimer: number | null;
+  hardTimer: number;
+  onProgress?: (received: number, total: number) => void;
+  resolve: (jpeg: Uint8Array) => void;
+  reject: (err: Error) => void;
 }
 
 export class HeyCyanBleClient {
@@ -100,7 +116,7 @@ export class HeyCyanBleClient {
   private callbacks: BleCallbacks;
 
   private pendingDataReport: (() => void) | null = null;
-  private pendingThumbnail: ((jpeg: Uint8Array) => void) | null = null;
+  private activeTransfer: ActiveThumbnailTransfer | null = null;
   private txChain: Promise<void> = Promise.resolve();
 
   public connected = false;
@@ -146,7 +162,6 @@ export class HeyCyanBleClient {
     this.connected = true;
     this.callbacks.onStatus(true, this.deviceName);
 
-    // Sync clock and query battery shortly after GATT settle.
     await sleep(350);
     await this.syncTime().catch(() => {});
     await sleep(200);
@@ -177,14 +192,15 @@ export class HeyCyanBleClient {
     this.notifyChar = null;
     this.reassembler.reset();
     this.pendingDataReport = null;
-    this.pendingThumbnail = null;
+    if (this.activeTransfer) {
+      this.abortTransfer(new Error('Очилата се разкачиха по време на прехвърлянето.'));
+    }
     this.callbacks.onStatus(false);
   }
 
   private async discoverChannels(server: BleGattServer): Promise<void> {
     const allChars = new Map<string, BleCharacteristic>();
 
-    // Query each known service individually first (most reliable on Bluefy iOS).
     for (const svcUuid of ALL_KNOWN_SERVICES) {
       try {
         const svc = await server.getPrimaryService(svcUuid);
@@ -195,11 +211,10 @@ export class HeyCyanBleClient {
           this.callbacks.onLog(`  Char ${c.uuid}`);
         }
       } catch {
-        // Service not present on this model; continue probing others.
+        // Service not present on this model.
       }
     }
 
-    // Fallback: enumerate all exposed primary services if nothing matched yet.
     if (allChars.size === 0) {
       try {
         const services = await server.getPrimaryServices();
@@ -216,7 +231,6 @@ export class HeyCyanBleClient {
       }
     }
 
-    // Preferred channel: HeyCyan large-data serial port (de5bf728 -> de5bf72a / de5bf729)
     const pairs: Array<[string, string, string]> = [
       [SERVICE_EXTRA, CHAR_EXTRA_WRITE, CHAR_EXTRA_NOTIFY],
       [SERVICE_QCSDK, CHAR_QCSDK_WRITE, CHAR_QCSDK_NOTIFY],
@@ -234,7 +248,6 @@ export class HeyCyanBleClient {
       }
     }
 
-    // Last-resort generic write/notify fallback so diagnostics still work on unexpected firmware.
     for (const c of allChars.values()) {
       if (!this.writeChar && (c.properties.writeWithoutResponse || c.properties.write)) {
         this.writeChar = c;
@@ -258,7 +271,6 @@ export class HeyCyanBleClient {
     const packet = buildPacket(cmdId, payload);
     this.callbacks.onLog(`TX 0x${cmdId.toString(16).padStart(2, '0')}: ${toHex(packet)}`);
 
-    // Serialize BLE writes so Bluefy / iOS CoreBluetooth never overlaps GATT ops.
     const writeTask = this.txChain.then(async () => {
       if (!this.writeChar) return;
       for (let offset = 0; offset < packet.length; offset += SAFE_TX_CHUNK_SIZE) {
@@ -274,7 +286,6 @@ export class HeyCyanBleClient {
     const copy = new Uint8Array(chunk.byteLength);
     copy.set(chunk);
     const buf: ArrayBuffer = copy.buffer;
-    // Bluefy iOS occasionally rejects writeValueWithoutResponse; fall back to writeValue.
     if (typeof char.writeValueWithoutResponse === 'function' && char.properties.writeWithoutResponse) {
       try {
         await char.writeValueWithoutResponse(buf);
@@ -301,7 +312,7 @@ export class HeyCyanBleClient {
   private handlePacket(pkt: ParsedPacket): void {
     const { cmdId, payload, crcValid } = pkt;
     this.callbacks.onLog(
-      `RX 0x${cmdId.toString(16).padStart(2, '0')} (${payload.length}B${crcValid ? '' : ', CRC!'}): ${toHex(payload, 24)}`
+      `RX 0x${cmdId.toString(16).padStart(2, '0')} (${payload.length}B${crcValid ? '' : ', CRC!'}): ${toHex(payload, 20)}`
     );
 
     if (cmdId === CmdId.BATTERY) {
@@ -317,31 +328,125 @@ export class HeyCyanBleClient {
       }
     }
 
-    if (cmdId === CmdId.DATA_REPORTING && this.pendingDataReport) {
-      const resolve = this.pendingDataReport;
-      this.pendingDataReport = null;
-      resolve();
-    }
-
     if (cmdId === CmdId.PICTURE_THUMBNAILS && payload.length > 0) {
-      const jpeg = extractJpegFromPayload(payload) ?? payload;
-      this.callbacks.onLog(`Получена AI снимка по BLE (${jpeg.length}B)`);
-      if (this.pendingThumbnail) {
-        const resolve = this.pendingThumbnail;
-        this.pendingThumbnail = null;
-        resolve(jpeg);
-      }
+      this.handleThumbnailPacket(payload);
+      return;
     }
 
-    const ev = parseNotifyEvent(payload);
-    if (ev) {
-      if (ev.battery) this.callbacks.onBattery(ev.battery);
-      if (ev.eventType === NotifyEvent.AI_RECOGNITION) {
-        this.callbacks.onLog('Натиснат AI бутон на очилата!');
-        this.callbacks.onAiButton();
+    if (cmdId === CmdId.DATA_REPORTING) {
+      const ev = parseNotifyEvent(payload);
+      if (ev) {
+        if (ev.battery) this.callbacks.onBattery(ev.battery);
+        if (ev.eventType === NotifyEvent.AI_RECOGNITION) {
+          if (this.pendingDataReport) {
+            const resolve = this.pendingDataReport;
+            this.pendingDataReport = null;
+            resolve();
+          } else if (!this.activeTransfer) {
+            // Unowned hardware AI-photo button press on the glasses!
+            this.callbacks.onLog('Физически AI бутон на очилата — свалям готовата снимка!');
+            this.callbacks.onAiButton();
+          }
+        } else if (ev.eventType === NotifyEvent.MICROPHONE && ev.micActive !== undefined) {
+          this.callbacks.onLog(`Бутон микрофон на очилата: ${ev.micActive ? 'активен' : 'спрян'}`);
+          this.callbacks.onMicButton?.(ev.micActive);
+        }
+        this.callbacks.onNotifyEvent?.(ev);
+      } else if (this.pendingDataReport) {
+        const resolve = this.pendingDataReport;
+        this.pendingDataReport = null;
+        resolve();
       }
-      this.callbacks.onNotifyEvent?.(ev);
     }
+  }
+
+  private handleThumbnailPacket(payload: Uint8Array): void {
+    const tx = this.activeTransfer;
+    if (!tx) return;
+
+    const chunk: ThumbnailChunk | null = parseThumbnailChunk(payload);
+    if (!chunk) {
+      this.callbacks.onLog('Невалиден 0xFD пакет (твърде къс).');
+      return;
+    }
+
+    const { total, index, data } = chunk;
+    if (total === 0) {
+      this.abortTransfer(new Error('Очилата върнаха total=0 (няма налична AI снимка).'));
+      return;
+    }
+
+    // Discard late packets from a previous transfer or duplicate chunks.
+    if (tx.expectedIndex === 0 && index !== 0) return;
+    if (index < tx.expectedIndex) return;
+    if (index !== tx.expectedIndex || index >= total) {
+      this.callbacks.onLog(`Неочакван пакет ${index}/${total} (очакван ${tx.expectedIndex}).`);
+      return;
+    }
+
+    if (tx.stallTimer !== null) {
+      window.clearTimeout(tx.stallTimer);
+      tx.stallTimer = null;
+    }
+
+    tx.totalCount = total;
+    tx.chunks.push(data);
+    tx.expectedIndex = index + 1;
+    tx.retriesLeft = 2;
+    tx.onProgress?.(tx.expectedIndex, total);
+
+    if (tx.expectedIndex >= total) {
+      // Assemble all chunks into the complete JPEG buffer.
+      const totalBytes = tx.chunks.reduce((sum, c) => sum + c.length, 0);
+      const merged = new Uint8Array(totalBytes);
+      let pos = 0;
+      for (const c of tx.chunks) {
+        merged.set(c, pos);
+        pos += c.length;
+      }
+      const jpeg = extractJpegFromPayload(merged) ?? merged;
+      this.callbacks.onLog(`Снимката е сглобена: ${total}/${total} пакета (${jpeg.length}B)`);
+
+      window.clearTimeout(tx.hardTimer);
+      this.activeTransfer = null;
+      tx.resolve(jpeg);
+      return;
+    }
+
+    // Request the next chunk (index + 1) and arm stall retry timer.
+    this.requestNextChunkWithRetry(tx);
+  }
+
+  private requestNextChunkWithRetry(tx: ActiveThumbnailTransfer): void {
+    const idx = tx.expectedIndex;
+    tx.stallTimer = window.setTimeout(() => {
+      if (this.activeTransfer !== tx) return;
+      if (tx.retriesLeft > 0) {
+        tx.retriesLeft--;
+        this.reassembler.reset();
+        this.callbacks.onLog(`Повторен опит за пакет ${idx}/${tx.totalCount || '?'}...`);
+        this.requestNextChunkWithRetry(tx);
+      } else {
+        this.abortTransfer(
+          new Error(`Прекъснато сваляне на пакет ${idx}/${tx.totalCount || '?'}.`)
+        );
+      }
+    }, 2200);
+
+    void this.sendCommand(CmdId.PICTURE_THUMBNAILS, buildThumbnailChunkRequest(idx)).catch((err) => {
+      if (this.activeTransfer === tx) {
+        this.abortTransfer(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private abortTransfer(err: Error): void {
+    const tx = this.activeTransfer;
+    if (!tx) return;
+    if (tx.stallTimer !== null) window.clearTimeout(tx.stallTimer);
+    window.clearTimeout(tx.hardTimer);
+    this.activeTransfer = null;
+    tx.reject(err);
   }
 
   // ── High-level commands ───────────────────────────────────────────────────
@@ -376,31 +481,45 @@ export class HeyCyanBleClient {
     await this.sendCommand(CmdId.VOICE_STATUS, new Uint8Array([mode])).catch(() => {});
   }
 
-  async requestThumbnailOnly(timeoutMs = 12000): Promise<Uint8Array> {
-    const thumbPromise = new Promise<Uint8Array>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        if (this.pendingThumbnail) {
-          this.pendingThumbnail = null;
-          reject(new Error('Таймаут при получаване на снимката по BLE.'));
-        }
+  async downloadThumbnail(
+    onProgress?: (received: number, total: number) => void,
+    timeoutMs = 25000
+  ): Promise<Uint8Array> {
+    if (this.activeTransfer) {
+      this.abortTransfer(new Error('Започна ново сваляне на снимка.'));
+    }
+
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const hardTimer = window.setTimeout(() => {
+        this.abortTransfer(new Error('Таймаут при сваляне на цялата снимка по BLE.'));
       }, timeoutMs);
 
-      this.pendingThumbnail = (jpeg) => {
-        window.clearTimeout(timer);
-        resolve(jpeg);
+      const tx: ActiveThumbnailTransfer = {
+        chunks: [],
+        expectedIndex: 0,
+        totalCount: 0,
+        retriesLeft: 2,
+        stallTimer: null,
+        hardTimer,
+        onProgress,
+        resolve,
+        reject,
       };
+      this.activeTransfer = tx;
+      this.requestNextChunkWithRetry(tx);
     });
-
-    await this.sendCommand(CmdId.PICTURE_THUMBNAILS);
-    return thumbPromise;
   }
 
-  async captureAiPhoto(thumbnailSize = 0x02, timeoutMs = 15000): Promise<Uint8Array> {
+  async captureAiPhoto(
+    thumbnailSize = 0x02,
+    onProgress?: (received: number, total: number) => void,
+    timeoutMs = 25000
+  ): Promise<Uint8Array> {
     const reportPromise = new Promise<void>((resolve) => {
       const timer = window.setTimeout(() => {
         this.pendingDataReport = null;
         resolve();
-      }, 3500);
+      }, 4500);
       this.pendingDataReport = () => {
         window.clearTimeout(timer);
         resolve();
@@ -409,9 +528,9 @@ export class HeyCyanBleClient {
 
     await this.sendCommand(CmdId.GLASSES_CONTROL, buildAiPhotoPayload(thumbnailSize));
     await reportPromise;
-    await sleep(450);
+    await sleep(300);
 
-    return this.requestThumbnailOnly(timeoutMs);
+    return this.downloadThumbnail(onProgress, timeoutMs);
   }
 }
 

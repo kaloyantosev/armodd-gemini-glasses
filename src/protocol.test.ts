@@ -9,11 +9,13 @@ import {
   buildDeviceModePayload,
   buildPacket,
   buildSyncTimePayload,
+  buildThumbnailChunkRequest,
   crc16Modbus,
   extractJpegFromPayload,
   parseBatteryPayload,
   parseNotifyEvent,
   parsePacket,
+  parseThumbnailChunk,
   parseWifiTransferPayload,
 } from './protocol.ts';
 
@@ -81,10 +83,38 @@ test('parseBatteryPayload, buildSyncTimePayload, buildDeviceModePayload, parseNo
   assert.deepEqual([...buildSyncTimePayload(0x01020304)], [0x04, 0x03, 0x02, 0x01]);
   assert.deepEqual([...buildDeviceModePayload(DeviceMode.PHOTO)], [0x02, 0x01, 0x01]);
 
-  const aiBtnPayload = new Uint8Array([0, 0, 0, 0, 0, 0, NotifyEvent.AI_RECOGNITION, 1]);
+  // Real 0x73 DATA_REPORTING payloads start directly with eventType at payload[0]
+  const aiBtnPayload = new Uint8Array([0x02, 0x00, 0x0c, 0x01, 0x00]);
   const ev = parseNotifyEvent(aiBtnPayload);
   assert.ok(ev);
   assert.equal(ev.eventType, NotifyEvent.AI_RECOGNITION);
+
+  const micEv = parseNotifyEvent(new Uint8Array([0x03, 0x01]));
+  assert.ok(micEv);
+  assert.equal(micEv.eventType, NotifyEvent.MICROPHONE);
+  assert.equal(micEv.micActive, true);
+});
+
+test('multi-chunk 0xFD thumbnail request and chunk parsing', () => {
+  assert.deepEqual([...buildThumbnailChunkRequest(0)], [0x01, 0x00, 0x00]);
+  assert.deepEqual([...buildThumbnailChunkRequest(12)], [0x01, 0x0c, 0x00]);
+  assert.deepEqual([...buildThumbnailChunkRequest(0x0102)], [0x01, 0x02, 0x01]);
+
+  const chunk0Payload = new Uint8Array([0x01, 0x02, 0x00, 0x00, 0x00, 0xff, 0xd8, 0xff, 0xe0]);
+  const chunk1Payload = new Uint8Array([0x01, 0x02, 0x00, 0x01, 0x00, 0x11, 0x22, 0xff, 0xd9]);
+
+  const c0 = parseThumbnailChunk(chunk0Payload);
+  const c1 = parseThumbnailChunk(chunk1Payload);
+  assert.ok(c0 && c1);
+  assert.equal(c0.total, 2);
+  assert.equal(c0.index, 0);
+  assert.equal(c1.total, 2);
+  assert.equal(c1.index, 1);
+
+  const combined = new Uint8Array(c0.data.length + c1.data.length);
+  combined.set(c0.data, 0);
+  combined.set(c1.data, c0.data.length);
+  assert.deepEqual([...combined], [0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0xff, 0xd9]);
 });
 
 test('parseWifiTransferPayload extracts SSID and password', () => {
