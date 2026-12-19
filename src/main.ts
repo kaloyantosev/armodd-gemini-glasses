@@ -4,14 +4,13 @@ import {
   DEFAULT_SYSTEM_INSTRUCTION,
   GeminiLiveBridge,
   PRESET_VOICES,
-  askGeminiVision,
+  askGeminiVisionWithSpeech,
   fetchLiveEphemeralToken,
 } from './gemini';
+import { base64ToBytes } from './protocol';
 
 const STORAGE_KEY_PIN = 'armodd_app_pin';
 const STORAGE_KEY_VOICE = 'armodd_gemini_voice';
-const STORAGE_KEY_PROMPT = 'armodd_gemini_sys_prompt';
-const STORAGE_KEY_SILENT = 'armodd_silent_reply';
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -21,80 +20,74 @@ const $ = <T extends HTMLElement>(id: string): T => {
 
 const bleBadge = $<HTMLSpanElement>('ble-badge');
 const battBadge = $<HTMLSpanElement>('battery-badge');
-const liveBadge = $<HTMLSpanElement>('live-badge');
+const aiBadge = $<HTMLSpanElement>('ai-badge');
 const bluefyBanner = $<HTMLElement>('bluefy-banner');
 const copyUrlBtn = $<HTMLButtonElement>('copy-url-btn');
+
+const aiModeBtn = $<HTMLButtonElement>('ai-mode-btn');
+const photoBtn = $<HTMLButtonElement>('photo-btn');
+const videoBtn = $<HTMLButtonElement>('video-btn');
+const statusLine = $<HTMLParagraphElement>('status-line');
+
+const historyList = $<HTMLDivElement>('history-list');
+const clearHistoryBtn = $<HTMLButtonElement>('clear-history-btn');
+
 const settingsDetails = $<HTMLDetailsElement>('settings-details');
 const pinInput = $<HTMLInputElement>('pin-input');
 const savePinBtn = $<HTMLButtonElement>('save-pin-btn');
 const voiceSelect = $<HTMLSelectElement>('voice-select');
-const autoBtnToggle = $<HTMLInputElement>('auto-btn-toggle');
-const silentReplyToggle = $<HTMLInputElement>('silent-reply-toggle');
-const sysPromptInput = $<HTMLTextAreaElement>('sys-prompt-input');
-
-const aiModeBtn = $<HTMLButtonElement>('ai-mode-btn');
-const bleBtn = $<HTMLButtonElement>('ble-btn');
-const liveBtn = $<HTMLButtonElement>('live-btn');
-const aiPhotoBtn = $<HTMLButtonElement>('ai-photo-btn');
-const muteBtn = $<HTMLButtonElement>('mute-btn');
-const photoBtn = $<HTMLButtonElement>('photo-btn');
-const videoStartBtn = $<HTMLButtonElement>('video-start-btn');
-const videoStopBtn = $<HTMLButtonElement>('video-stop-btn');
-const findBtn = $<HTMLButtonElement>('find-btn');
-const battBtn = $<HTMLButtonElement>('batt-btn');
-const fallbackPhotoInput = $<HTMLInputElement>('fallback-photo-input');
-
-const photoCard = $<HTMLElement>('photo-card');
-const previewImg = $<HTMLImageElement>('preview-img');
-const photoMeta = $<HTMLSpanElement>('photo-meta');
-const transcriptEl = $<HTMLDivElement>('transcript');
-const clearChatBtn = $<HTMLButtonElement>('clear-chat-btn');
-const textForm = $<HTMLFormElement>('text-form');
-const textInput = $<HTMLInputElement>('text-input');
 const bleLogEl = $<HTMLPreElement>('ble-log');
 const copyLogBtn = $<HTMLButtonElement>('copy-log-btn');
 
-let lastPhotoUrl: string | null = null;
-let lastPhotoBytes: Uint8Array | null = null;
-let busyAiPhoto = false;
-let lastMsgRole: 'user' | 'gemini' | 'system' | null = null;
-let lastMsgNode: HTMLDivElement | null = null;
+let videoRecording = false;
+let inFlightCapture: Promise<Uint8Array | null> | null = null;
+let activeHistoryTextEl: HTMLDivElement | null = null;
+let speechCtx: AudioContext | null = null;
+let currentSpeechSource: AudioBufferSourceNode | null = null;
+
+function setStatus(text: string): void {
+  statusLine.textContent = text;
+}
 
 function appendLog(msg: string): void {
   const ts = new Date().toTimeString().slice(0, 8);
-  const line = `[${ts}] ${msg}\n`;
-  bleLogEl.textContent = (bleLogEl.textContent + line).slice(-12000);
+  bleLogEl.textContent = (bleLogEl.textContent + `[${ts}] ${msg}\n`).slice(-12000);
   bleLogEl.scrollTop = bleLogEl.scrollHeight;
 }
 
-function appendMessage(role: 'user' | 'gemini' | 'system', text: string, streamAppend = false): void {
-  const empty = transcriptEl.querySelector('.empty');
+function appendHistoryEntry(text: string, streaming = false): void {
+  const empty = historyList.querySelector('.empty');
   if (empty) empty.remove();
 
-  // Merge streaming transcript fragments from the same speaker into one bubble.
-  if (streamAppend && lastMsgRole === role && lastMsgNode) {
-    lastMsgNode.textContent += text;
-    transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  if (streaming && activeHistoryTextEl) {
+    activeHistoryTextEl.textContent += text;
+    historyList.scrollTop = 0;
     return;
   }
 
-  const div = document.createElement('div');
-  div.className = `msg ${role}`;
-  div.textContent = text;
-  transcriptEl.appendChild(div);
-  transcriptEl.scrollTop = transcriptEl.scrollHeight;
-  lastMsgRole = role;
-  lastMsgNode = div;
+  const clean = streaming ? text : text.trim();
+  if (!clean) return;
+
+  const entry = document.createElement('div');
+  entry.className = 'entry';
+
+  const timeEl = document.createElement('div');
+  timeEl.className = 'entry-time';
+  timeEl.textContent = new Date().toTimeString().slice(0, 5);
+
+  const textEl = document.createElement('div');
+  textEl.className = 'entry-text';
+  textEl.textContent = clean;
+
+  entry.append(timeEl, textEl);
+  historyList.prepend(entry);
+  historyList.scrollTop = 0;
+
+  activeHistoryTextEl = streaming ? textEl : null;
 }
 
-function showPhoto(jpegBytes: Uint8Array, sourceLabel: string): void {
-  lastPhotoBytes = jpegBytes;
-  if (lastPhotoUrl) URL.revokeObjectURL(lastPhotoUrl);
-  const blob = new Blob([new Uint8Array(jpegBytes)], { type: 'image/jpeg' });
-  lastPhotoUrl = URL.createObjectURL(blob);
-  previewImg.src = lastPhotoUrl;
-  photoMeta.textContent = `${sourceLabel} · ${(jpegBytes.length / 1024).toFixed(1)} KB`;
-  photoCard.classList.remove('hidden');
+function finishHistoryTurn(): void {
+  activeHistoryTextEl = null;
 }
 
 function getAppPin(): string {
@@ -102,56 +95,93 @@ function getAppPin(): string {
   if (!pin) {
     settingsDetails.open = true;
     pinInput.focus();
-    throw new Error('Първо въведи твоя APP_PIN в Настройки.');
+    throw new Error('Въведи PIN в Настройки долу.');
   }
   return pin;
 }
 
-function setBleControlsEnabled(enabled: boolean): void {
-  aiPhotoBtn.disabled = !enabled || busyAiPhoto;
-  photoBtn.disabled = !enabled;
-  videoStartBtn.disabled = !enabled;
-  videoStopBtn.disabled = !enabled;
-  findBtn.disabled = !enabled;
-  battBtn.disabled = !enabled;
+// Unlock AudioContext synchronously during user tap so iOS/Bluefy allows playback after async BLE.
+function unlockSpeechAudio(): AudioContext | null {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!speechCtx || speechCtx.state === 'closed') {
+    speechCtx = new AudioCtx();
+  }
+  if (speechCtx.state === 'suspended') {
+    void speechCtx.resume();
+  }
+  return speechCtx;
 }
 
-function speakTextFallback(text: string): void {
-  if (!('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'bg-BG';
-    window.speechSynthesis.speak(u);
-  } catch {
-    // Ignore if speechSynthesis is restricted.
+async function playSpokenAudio(audioBase64: string | undefined, fallbackText: string): Promise<void> {
+  if (audioBase64) {
+    const ctx = unlockSpeechAudio();
+    if (ctx) {
+      try {
+        if (currentSpeechSource) {
+          try {
+            currentSpeechSource.stop();
+          } catch {
+            // Already stopped.
+          }
+        }
+        const bytes = base64ToBytes(audioBase64);
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const decoded = await ctx.decodeAudioData(copy.buffer);
+        const src = ctx.createBufferSource();
+        src.buffer = decoded;
+        src.connect(ctx.destination);
+        currentSpeechSource = src;
+        void ble.notifyAiSpeaking(true);
+        src.onended = () => {
+          if (currentSpeechSource === src) currentSpeechSource = null;
+          void ble.notifyAiSpeaking(false);
+        };
+        src.start(0);
+        return;
+      } catch (err) {
+        appendLog(`Audio decode fallback: ${String(err)}`);
+      }
+    }
+  }
+
+  // Fallback to browser TTS if server audio unavailable.
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(fallbackText);
+      u.lang = 'bg-BG';
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Ignore if restricted.
+    }
   }
 }
 
-const live = new GeminiLiveBridge();
+function updateButtons(): void {
+  const aiOn = live.isActive;
+  aiModeBtn.textContent = aiOn ? '⏹ Спри AI Mode' : '⚡ AI Mode';
+  aiModeBtn.className = `btn hero ${aiOn ? 'danger' : 'accent'}`;
 
-function updateAiModeButton(): void {
-  const running = ble.connected && live.isActive;
-  aiModeBtn.textContent = running
-    ? '⏹ Спри AI режим'
-    : ble.connected
-      ? '⚡ Включи AI режим (Gemini Live)'
-      : '⚡ Включи AI режим (Очила + Gemini)';
-  aiModeBtn.className = `btn ${running ? 'danger' : 'accent'}`;
+  videoBtn.textContent = videoRecording ? '⏹ Стоп видео' : '🎥 Видео';
+  videoBtn.className = `btn ${videoRecording ? 'danger' : 'secondary'}`;
 }
+
+const live = new GeminiLiveBridge();
 
 const ble = new HeyCyanBleClient({
   onLog: appendLog,
   onStatus: (connected, deviceName) => {
     bleBadge.textContent = connected ? `BLE: ${deviceName || 'ОК'}` : 'BLE: Изкл.';
     bleBadge.className = `badge ${connected ? 'on' : 'off'}`;
-    bleBtn.textContent = connected ? 'Разкачи BLE' : 'Свържи BLE';
-    bleBtn.className = `btn small ${connected ? 'danger' : 'primary'}`;
     if (!connected) {
       battBadge.classList.add('hidden');
+      videoRecording = false;
     }
-    setBleControlsEnabled(connected);
-    updateAiModeButton();
+    updateButtons();
   },
   onBattery: ({ level, charging }) => {
     battBadge.textContent = `${charging ? '⚡' : '🔋'} ${level}%`;
@@ -159,106 +189,158 @@ const ble = new HeyCyanBleClient({
     battBadge.classList.remove('hidden');
   },
   onAiButton: () => {
-    if (autoBtnToggle.checked) {
-      // Physical AI button already snapped the photo — pull all 0xFD chunks directly.
-      void handleHardwareAiPhoto('Бутон на очилата');
-    }
+    void handlePhotoFlow(true);
   },
   onMicButton: (active) => {
     if (active && !live.isActive && pinInput.value.trim()) {
-      appendMessage('system', 'Засечен гласов бутон на очилата — включвам Gemini Live...');
-      void startGeminiLiveSession();
+      void startAiMode();
     }
   },
-  onWifiInfo: ({ ssid, password }) => {
-    appendMessage('system', `Очилата пуснаха Wi-Fi: ${ssid} (парола: ${password})`);
-  },
+  onWifiInfo: () => {},
 });
 
-async function sendPhotoToGemini(jpegBytes: Uint8Array, prompt?: string): Promise<void> {
-  const appPin = getAppPin();
-  const finalPrompt = prompt?.trim() || 'Какво виждаш на снимката от очилата? Отговори кратко.';
-  const silentAppOnly = silentReplyToggle.checked;
+// Deduplicates simultaneous keyword + Gemini tool photo captures into a single BLE snap.
+async function captureSharedPhoto(hardwareAlreadySnapped = false): Promise<Uint8Array | null> {
+  if (!ble.connected) return null;
+  if (inFlightCapture) return inFlightCapture;
 
-  // When voice Live is active AND silent app-only mode is OFF, stream frame into voice session.
-  if (live.isActive && !silentAppOnly) {
-    live.sendImageFrame(jpegBytes, finalPrompt);
-    appendMessage('system', 'Снимката е пратена към Gemini 4 Live.');
-    return;
-  }
-
-  // Direct text answer straight into the app via Vercel /api/vision (no voice spoken aloud when silent is ON).
-  appendMessage('user', `[Снимка] ${finalPrompt}`);
-  liveBadge.textContent = 'AI: Мисли...';
-  liveBadge.className = 'badge busy';
-  try {
-    const answer = await askGeminiVision(
-      appPin,
-      jpegBytes,
-      finalPrompt,
-      sysPromptInput.value.trim()
-    );
-    appendMessage('gemini', answer);
-    if (!silentAppOnly) {
-      speakTextFallback(answer);
+  const task = (async () => {
+    photoBtn.disabled = true;
+    try {
+      const onProgress = (done: number, total: number) => {
+        setStatus(`Свалям снимка ${done}/${total}...`);
+      };
+      if (hardwareAlreadySnapped) {
+        setStatus('Свалям снимка от очилата...');
+        return await ble.downloadThumbnail(onProgress);
+      }
+      setStatus('Снимам от очилата...');
+      return await ble.captureAiPhoto(0x02, onProgress);
+    } finally {
+      photoBtn.disabled = false;
+      inFlightCapture = null;
     }
-  } finally {
-    liveBadge.textContent = live.isActive ? 'AI: Live' : 'AI: Изкл.';
-    liveBadge.className = `badge ${live.isActive ? 'on' : 'off'}`;
-  }
+  })();
+
+  inFlightCapture = task;
+  return task;
 }
 
-async function handleAiPhotoFromGlasses(triggerLabel: string): Promise<void> {
-  if (!ble.connected || busyAiPhoto) return;
-  busyAiPhoto = true;
-  setBleControlsEnabled(true);
-  aiPhotoBtn.textContent = 'Снимам по BLE...';
+async function handlePhotoFlow(hardwareAlreadySnapped = false): Promise<void> {
   try {
-    const jpeg = await ble.captureAiPhoto(0x02, (done, total) => {
-      aiPhotoBtn.textContent = `Свалям снимка ${done}/${total}...`;
-    });
-    showPhoto(jpeg, triggerLabel);
-    aiPhotoBtn.textContent = 'Питам Gemini...';
-    await sendPhotoToGemini(jpeg, textInput.value);
-    textInput.value = '';
+    const appPin = getAppPin();
+    if (!ble.connected) {
+      setStatus('Свързване на очилата...');
+      await ble.connect();
+    }
+
+    const jpeg = await captureSharedPhoto(hardwareAlreadySnapped);
+    if (!jpeg) {
+      setStatus('Очилата не върнаха снимка.');
+      return;
+    }
+
+    // In AI Mode: send frame straight into Gemini 4 Live so it speaks natively over glasses audio.
+    if (live.isActive) {
+      live.sendImageFrame(jpeg, 'Опиши кратко на глас какво виждаш на тази снимка.');
+      setStatus('Gemini анализира снимката...');
+      return;
+    }
+
+    // Outside AI Mode: analyze + generate Gemini TTS audio and speak aloud (log only spoken answer in History).
+    setStatus('Gemini анализира и изговаря...');
+    aiBadge.textContent = 'AI: Говори...';
+    aiBadge.className = 'badge busy';
+    try {
+      const res = await askGeminiVisionWithSpeech(
+        appPin,
+        jpeg,
+        voiceSelect.value,
+        DEFAULT_SYSTEM_INSTRUCTION
+      );
+      appendHistoryEntry(res.text);
+      await playSpokenAudio(res.audioBase64, res.text);
+      setStatus('Готово.');
+    } finally {
+      aiBadge.textContent = live.isActive ? 'AI: Live' : 'AI: Изкл.';
+      aiBadge.className = `badge ${live.isActive ? 'on' : 'off'}`;
+    }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    appendLog(`AI снимка грешка: ${message}`);
-    appendMessage('system', `Грешка при AI снимка: ${message}`);
-  } finally {
-    busyAiPhoto = false;
-    aiPhotoBtn.textContent = 'Снимай от очилата → Gemini';
-    setBleControlsEnabled(ble.connected);
+    const msg = err instanceof Error ? err.message : String(err);
+    appendLog(`Снимка грешка: ${msg}`);
+    setStatus(`Грешка: ${msg}`);
   }
 }
 
-async function handleHardwareAiPhoto(triggerLabel: string): Promise<void> {
-  if (!ble.connected || busyAiPhoto) return;
-  busyAiPhoto = true;
-  setBleControlsEnabled(true);
-  aiPhotoBtn.textContent = 'Свалям снимка от бутона...';
+async function startAiMode(): Promise<void> {
+  if (live.isActive) return;
+  aiModeBtn.disabled = true;
   try {
-    const jpeg = await ble.downloadThumbnail((done, total) => {
-      aiPhotoBtn.textContent = `Свалям снимка ${done}/${total}...`;
+    const appPin = getAppPin();
+    if (!ble.connected && isWebBluetoothAvailable()) {
+      setStatus('Свързване на очилата по BLE...');
+      await ble.connect();
+    }
+
+    setStatus('Стартиране на Gemini AI Mode...');
+    aiBadge.textContent = 'AI: Свързва...';
+    aiBadge.className = 'badge busy';
+
+    const ephemeralToken = await fetchLiveEphemeralToken(appPin);
+    await live.start({
+      ephemeralToken,
+      voice: voiceSelect.value,
+      systemInstruction: DEFAULT_SYSTEM_INSTRUCTION,
+      onLog: appendLog,
+      onStatus: (state, detail) => {
+        if (state === 'live') {
+          aiBadge.textContent = 'AI: Live';
+          aiBadge.className = 'badge on';
+          setStatus('AI Mode активен — кажи „Какво виждаш?“ за авто-снимка.');
+        } else if (state === 'connecting') {
+          aiBadge.textContent = 'AI: Свързва...';
+          aiBadge.className = 'badge busy';
+        } else {
+          aiBadge.textContent = 'AI: Изкл.';
+          aiBadge.className = 'badge off';
+          finishHistoryTurn();
+          setStatus(detail && detail !== 'Спряно' ? `AI Mode спря: ${detail}` : 'AI Mode спрян.');
+        }
+        aiModeBtn.disabled = false;
+        updateButtons();
+      },
+      onGeminiSpeechChunk: (chunk) => appendHistoryEntry(chunk, true),
+      onGeminiTurnComplete: () => {
+        finishHistoryTurn();
+        if (live.isActive) {
+          setStatus('AI Mode активен — слуша...');
+        }
+      },
+      onCapturePhotoRequested: async (reason) => {
+        setStatus(reason === 'keyword' ? 'Чух „виждаш“ — снимам...' : 'Gemini снима от очилата...');
+        const jpeg = await captureSharedPhoto(false);
+        if (jpeg && live.isActive) {
+          setStatus('Gemini анализира снимката...');
+        }
+        return jpeg;
+      },
+      onSpeakingChange: (speaking) => {
+        void ble.notifyAiSpeaking(speaking);
+      },
     });
-    showPhoto(jpeg, triggerLabel);
-    aiPhotoBtn.textContent = 'Питам Gemini...';
-    await sendPhotoToGemini(jpeg, textInput.value);
-    textInput.value = '';
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    appendLog(`Бутон снимка грешка: ${message}`);
-    appendMessage('system', `Грешка при снимка от бутона: ${message}`);
-  } finally {
-    busyAiPhoto = false;
-    aiPhotoBtn.textContent = 'Снимай от очилата → Gemini';
-    setBleControlsEnabled(ble.connected);
+    const msg = err instanceof Error ? err.message : String(err);
+    appendLog(`AI Mode грешка: ${msg}`);
+    setStatus(`Грешка: ${msg}`);
+    aiBadge.textContent = 'AI: Изкл.';
+    aiBadge.className = 'badge off';
+    aiModeBtn.disabled = false;
+    updateButtons();
   }
 }
 
-// ── Init UI state ─────────────────────────────────────────────────────────────
+// ── Init ──────────────────────────────────────────────────────────────────────
 
-// Clean up any legacy raw API key stored before Vercel server migration.
 localStorage.removeItem('armodd_gemini_api_key');
 
 for (const v of PRESET_VOICES) {
@@ -274,27 +356,68 @@ if (savedPin) {
   settingsDetails.open = false;
 }
 voiceSelect.value = localStorage.getItem(STORAGE_KEY_VOICE) || 'Kore';
-sysPromptInput.value = localStorage.getItem(STORAGE_KEY_PROMPT) || DEFAULT_SYSTEM_INSTRUCTION;
-const savedSilent = localStorage.getItem(STORAGE_KEY_SILENT);
-silentReplyToggle.checked = savedSilent === null ? true : savedSilent === '1';
 
 if (!isWebBluetoothAvailable()) {
   bluefyBanner.classList.remove('hidden');
-  bleBtn.disabled = true;
-  appendLog('Web Bluetooth не е наличен в този браузър. Ползвай Bluefy на iOS.');
+  appendLog('Web Bluetooth не е наличен — отвори в Bluefy на iOS.');
 }
 
-// ── Event handlers ────────────────────────────────────────────────────────────
+// ── Events ────────────────────────────────────────────────────────────────────
+
+aiModeBtn.addEventListener('click', () => {
+  if (live.isActive) {
+    live.stop();
+    updateButtons();
+    return;
+  }
+  void startAiMode();
+});
+
+photoBtn.addEventListener('click', () => {
+  unlockSpeechAudio();
+  void handlePhotoFlow(false);
+});
+
+videoBtn.addEventListener('click', async () => {
+  videoBtn.disabled = true;
+  try {
+    if (!ble.connected) {
+      setStatus('Свързване на очилата...');
+      await ble.connect();
+    }
+    if (!videoRecording) {
+      await ble.startVideo();
+      videoRecording = true;
+      setStatus('Записва видео на очилата...');
+    } else {
+      await ble.stopVideo();
+      videoRecording = false;
+      setStatus('Видеото е спряно и запазено на очилата.');
+    }
+    updateButtons();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendLog(`Видео грешка: ${msg}`);
+    setStatus(`Грешка: ${msg}`);
+  } finally {
+    videoBtn.disabled = false;
+  }
+});
+
+clearHistoryBtn.addEventListener('click', () => {
+  historyList.innerHTML = '<p class="empty">Тук ще се записва какво е казал Gemini.</p>';
+  activeHistoryTextEl = null;
+});
 
 savePinBtn.addEventListener('click', () => {
   const pin = pinInput.value.trim();
   if (pin) {
     localStorage.setItem(STORAGE_KEY_PIN, pin);
     settingsDetails.open = false;
-    appendMessage('system', 'PIN кодът е запазен локално на телефона.');
+    setStatus('PIN запазен.');
   } else {
     localStorage.removeItem(STORAGE_KEY_PIN);
-    appendMessage('system', 'PIN кодът е изтрит.');
+    setStatus('PIN изтрит.');
   }
 });
 
@@ -302,217 +425,16 @@ voiceSelect.addEventListener('change', () => {
   localStorage.setItem(STORAGE_KEY_VOICE, voiceSelect.value);
 });
 
-silentReplyToggle.addEventListener('change', () => {
-  localStorage.setItem(STORAGE_KEY_SILENT, silentReplyToggle.checked ? '1' : '0');
-});
-
-sysPromptInput.addEventListener('change', () => {
-  localStorage.setItem(STORAGE_KEY_PROMPT, sysPromptInput.value.trim() || DEFAULT_SYSTEM_INSTRUCTION);
-});
-
 copyUrlBtn.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(window.location.href);
     copyUrlBtn.textContent = 'Копирано!';
     window.setTimeout(() => {
-      copyUrlBtn.textContent = 'Копирай линка за Bluefy';
-    }, 1800);
+      copyUrlBtn.textContent = 'Копирай линка';
+    }, 1500);
   } catch {
-    appendMessage('system', `Копирай ръчно: ${window.location.href}`);
+    setStatus(`Копирай ръчно: ${window.location.href}`);
   }
-});
-
-bleBtn.addEventListener('click', async () => {
-  if (ble.connected) {
-    ble.disconnect();
-    return;
-  }
-  bleBtn.disabled = true;
-  bleBtn.textContent = 'Свързване...';
-  try {
-    await ble.connect();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    appendLog(`BLE грешка: ${message}`);
-    appendMessage('system', `BLE грешка: ${message}`);
-    bleBtn.textContent = 'Свържи BLE';
-  } finally {
-    bleBtn.disabled = !isWebBluetoothAvailable();
-  }
-});
-
-async function startGeminiLiveSession(): Promise<void> {
-  if (live.isActive) return;
-  try {
-    const appPin = getAppPin();
-    liveBtn.disabled = true;
-    liveBadge.textContent = 'AI: Token...';
-    liveBadge.className = 'badge busy';
-    const ephemeralToken = await fetchLiveEphemeralToken(appPin);
-    await live.start({
-      ephemeralToken,
-      voice: voiceSelect.value,
-      systemInstruction: sysPromptInput.value.trim() || DEFAULT_SYSTEM_INSTRUCTION,
-      onLog: appendLog,
-      onStatus: (state, detail) => {
-        if (state === 'connecting') {
-          liveBadge.textContent = 'AI: Свързва...';
-          liveBadge.className = 'badge busy';
-          liveBtn.textContent = 'Свързване...';
-        } else if (state === 'live') {
-          liveBadge.textContent = 'AI: Live';
-          liveBadge.className = 'badge on';
-          liveBtn.textContent = 'Спри Live';
-          liveBtn.className = 'btn danger small';
-          liveBtn.disabled = false;
-          muteBtn.classList.remove('hidden');
-          muteBtn.textContent = 'Заглуши';
-          appendMessage('system', 'Gemini 4 Live е активен — говори свободно.');
-        } else {
-          liveBadge.textContent = 'AI: Изкл.';
-          liveBadge.className = 'badge off';
-          liveBtn.textContent = 'Gemini Live Глас';
-          liveBtn.className = 'btn secondary small';
-          liveBtn.disabled = false;
-          muteBtn.classList.add('hidden');
-          if (detail && detail !== 'Спряно') {
-            appendMessage('system', `Gemini Live спрян: ${detail}`);
-          }
-        }
-        updateAiModeButton();
-      },
-      onTranscript: (role, text) => appendMessage(role, text, true),
-      onSpeakingChange: (speaking) => {
-        void ble.notifyAiSpeaking(speaking);
-      },
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    appendLog(`Gemini Live старт грешка: ${message}`);
-    appendMessage('system', `Грешка: ${message}`);
-    liveBadge.textContent = 'AI: Изкл.';
-    liveBadge.className = 'badge off';
-    liveBtn.disabled = false;
-    liveBtn.textContent = 'Gemini Live Глас';
-    liveBtn.className = 'btn secondary small';
-    updateAiModeButton();
-  }
-}
-
-aiModeBtn.addEventListener('click', async () => {
-  if (ble.connected && live.isActive) {
-    live.stop();
-    updateAiModeButton();
-    return;
-  }
-  aiModeBtn.disabled = true;
-  try {
-    getAppPin();
-    if (!ble.connected && isWebBluetoothAvailable()) {
-      aiModeBtn.textContent = 'Свързване на очилата...';
-      await ble.connect();
-    }
-    if (!live.isActive) {
-      aiModeBtn.textContent = 'Стартиране на Gemini Live...';
-      await startGeminiLiveSession();
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    appendLog(`AI режим грешка: ${message}`);
-    appendMessage('system', `AI режим грешка: ${message}`);
-  } finally {
-    aiModeBtn.disabled = false;
-    updateAiModeButton();
-  }
-});
-
-liveBtn.addEventListener('click', () => {
-  if (live.isActive) {
-    live.stop();
-    return;
-  }
-  void startGeminiLiveSession();
-});
-
-muteBtn.addEventListener('click', () => {
-  const next = !live.isMuted;
-  live.setMuted(next);
-  muteBtn.textContent = next ? 'Включи мик.' : 'Заглуши';
-  muteBtn.className = `btn small ${next ? 'danger' : 'secondary'}`;
-});
-
-aiPhotoBtn.addEventListener('click', () => {
-  void handleAiPhotoFromGlasses('Очила (BLE)');
-});
-
-photoBtn.addEventListener('click', () => {
-  void ble.takePhoto().then(
-    () => appendMessage('system', 'Направена снимка в паметта на очилата.'),
-    (e) => appendMessage('system', `Грешка: ${String(e)}`)
-  );
-});
-
-videoStartBtn.addEventListener('click', () => {
-  void ble.startVideo().then(
-    () => appendMessage('system', 'Записът на видео стартира.'),
-    (e) => appendMessage('system', `Грешка: ${String(e)}`)
-  );
-});
-
-videoStopBtn.addEventListener('click', () => {
-  void ble.stopVideo().then(
-    () => appendMessage('system', 'Записът на видео спря.'),
-    (e) => appendMessage('system', `Грешка: ${String(e)}`)
-  );
-});
-
-findBtn.addEventListener('click', () => {
-  void ble.findDevice().catch((e) => appendMessage('system', `Грешка: ${String(e)}`));
-});
-
-battBtn.addEventListener('click', () => {
-  void ble.getBattery().catch((e) => appendMessage('system', `Грешка: ${String(e)}`));
-});
-
-fallbackPhotoInput.addEventListener('change', async () => {
-  const file = fallbackPhotoInput.files?.[0];
-  fallbackPhotoInput.value = '';
-  if (!file) return;
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    showPhoto(bytes, 'Телефон / Файл');
-    await sendPhotoToGemini(bytes, textInput.value);
-    textInput.value = '';
-  } catch (err) {
-    appendMessage('system', `Грешка: ${err instanceof Error ? err.message : String(err)}`);
-  }
-});
-
-textForm.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const prompt = textInput.value.trim();
-  if (!prompt) return;
-  textInput.value = '';
-
-  try {
-    if (live.isActive && !silentReplyToggle.checked) {
-      live.sendText(prompt);
-    } else if (lastPhotoBytes) {
-      await sendPhotoToGemini(lastPhotoBytes, prompt);
-    } else if (live.isActive) {
-      live.sendText(prompt);
-    } else {
-      appendMessage('system', 'Стартирай Gemini Live или първо снимай.');
-    }
-  } catch (err) {
-    appendMessage('system', `Грешка: ${err instanceof Error ? err.message : String(err)}`);
-  }
-});
-
-clearChatBtn.addEventListener('click', () => {
-  transcriptEl.innerHTML = '<p class="empty">Историята е изчистена.</p>';
-  lastMsgRole = null;
-  lastMsgNode = null;
 });
 
 copyLogBtn.addEventListener('click', async () => {
@@ -523,6 +445,8 @@ copyLogBtn.addEventListener('click', async () => {
       copyLogBtn.textContent = 'Копирай лога';
     }, 1500);
   } catch {
-    appendLog('Неуспешно копиране в клипборда.');
+    appendLog('Неуспешно копиране.');
   }
 });
+
+updateButtons();

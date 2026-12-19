@@ -1,6 +1,6 @@
-// Official @google/genai wrapper for Gemini 4 Live (voice + glasses vision) and quick vision Q&A.
+// Official @google/genai wrapper for Gemini 4 Live (voice + auto-vision tools) and spoken photo replies.
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
-import { base64ToBytes, bytesToBase64 } from './protocol';
+import { base64ToBytes, bytesToBase64, shouldAutoCaptureFromSpeech } from './protocol';
 
 export const LIVE_MODEL = 'gemini-4-live';
 export const VISION_MODEL = 'gemini-4-hydrogen';
@@ -9,14 +9,18 @@ export const PRESET_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede'] as co
 export type PresetVoice = (typeof PRESET_VOICES)[number];
 
 export const DEFAULT_SYSTEM_INSTRUCTION =
-  'Ти си гласов AI асистент в умни очила. Отговаряй кратко, ясно и директно на езика на потребителя (по подразбиране български). Когато получиш снимка от очилата, опиши най-важното в 1–3 кратки изречения, освен ако не ти поискат детайли.';
+  'Ти си гласов AI асистент в умни очила. Отговаряй кратко, ясно и директно на езика на потребителя (по подразбиране български). Винаги когато потребителят пита какво виждаш, каже „виждаш“, „виж“, „погледни“, „прочети“, „снимай“ или пита за нещо пред себе си, ВЕДНАГА извикай функцията take_glasses_photo, за да видиш реална снимка от очилата, и след това отговори на глас кратко в 1–3 изречения.';
+
+const AUTO_CAPTURE_COOLDOWN_MS = 6000;
 
 export interface LiveSessionOptions {
   ephemeralToken: string;
   voice: string;
   systemInstruction: string;
   onStatus: (state: 'connecting' | 'live' | 'closed', detail?: string) => void;
-  onTranscript: (role: 'user' | 'gemini', text: string) => void;
+  onGeminiSpeechChunk: (text: string) => void;
+  onGeminiTurnComplete: () => void;
+  onCapturePhotoRequested: (reason: 'tool' | 'keyword') => Promise<Uint8Array | null>;
   onSpeakingChange?: (speaking: boolean) => void;
   onLog: (msg: string) => void;
 }
@@ -35,16 +39,14 @@ export class GeminiLiveBridge {
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
   private pcmChunkAccumulator: number[] = [];
-  private muted = false;
   private speaking = false;
   private callbacks: LiveSessionOptions | null = null;
 
+  private rollingUserTranscript = '';
+  private lastKeywordCaptureAt = 0;
+
   public get isActive(): boolean {
     return this.session !== null;
-  }
-
-  public get isMuted(): boolean {
-    return this.muted;
   }
 
   async start(opts: LiveSessionOptions): Promise<void> {
@@ -52,11 +54,12 @@ export class GeminiLiveBridge {
       this.stop();
     }
     this.callbacks = opts;
-    this.muted = false;
     this.pcmChunkAccumulator = [];
+    this.rollingUserTranscript = '';
+    this.lastKeywordCaptureAt = 0;
     opts.onStatus('connecting', 'Свързване с Gemini 4 Live...');
 
-    // Create & unlock AudioContext synchronously inside the user tap gesture (required on iOS).
+    // Create & unlock AudioContext synchronously inside user gesture (required on iOS).
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -69,7 +72,6 @@ export class GeminiLiveBridge {
       await ctx.resume();
     }
 
-    // Request mic audio (on iPhone paired with ARMODD glasses, iOS routes Bluetooth HFP mic + speaker).
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Липсва достъп до микрофона (getUserMedia). Провери HTTPS и разрешенията.');
     }
@@ -102,6 +104,17 @@ export class GeminiLiveBridge {
         systemInstruction: {
           parts: [{ text: opts.systemInstruction || DEFAULT_SYSTEM_INSTRUCTION }],
         },
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'take_glasses_photo',
+                description:
+                  'Capture a photo from the user smart glasses camera right now. Call this immediately whenever the user asks what you see, asks you to look, read text, identify an object, or says words like виждаш, виж, погледни, снимай, прочети, камера, see, look.',
+              },
+            ],
+          },
+        ],
       },
       callbacks: {
         onopen: () => {
@@ -122,7 +135,7 @@ export class GeminiLiveBridge {
 
     this.session = session;
     await this.setupMicCapture(ctx, this.mediaStream);
-    opts.onStatus('live', 'Gemini 4 Live активен');
+    opts.onStatus('live', 'AI Mode активен');
   }
 
   stop(): void {
@@ -138,34 +151,12 @@ export class GeminiLiveBridge {
     this.cleanupLocal('Спряно');
   }
 
-  setMuted(muted: boolean): void {
-    this.muted = muted;
-    if (muted && this.session) {
-      try {
-        this.session.sendRealtimeInput({ audioStreamEnd: true });
-      } catch {
-        // Ignore if closing.
-      }
-    }
-  }
-
-  sendText(text: string): void {
-    if (!this.session) {
-      throw new Error('Gemini Live сесията не е активна.');
-    }
-    const clean = text.trim();
-    if (!clean) return;
-    this.session.sendRealtimeInput({ text: clean });
-    this.callbacks?.onTranscript('user', clean);
-  }
-
   sendImageFrame(jpegBytes: Uint8Array, prompt?: string): void {
     if (!this.session) {
-      throw new Error('Gemini Live сесията не е активна.');
+      throw new Error('AI Mode не е активен.');
     }
-    const b64 = bytesToBase64(jpegBytes);
     this.session.sendRealtimeInput({
-      video: { data: b64, mimeType: 'image/jpeg' },
+      video: { data: bytesToBase64(jpegBytes), mimeType: 'image/jpeg' },
     });
     if (prompt && prompt.trim()) {
       this.session.sendRealtimeInput({ text: prompt.trim() });
@@ -176,7 +167,6 @@ export class GeminiLiveBridge {
     const src = ctx.createMediaStreamSource(stream);
     this.sourceNode = src;
 
-    // Silent sink keeps audio graph active without playing mic echo locally.
     const sink = ctx.createGain();
     sink.gain.value = 0;
     sink.connect(ctx.destination);
@@ -194,14 +184,13 @@ export class GeminiLiveBridge {
         src.connect(worklet);
         worklet.connect(sink);
         this.workletNode = worklet;
-        this.callbacks?.onLog(`Микрофон активен чрез AudioWorklet (${inputRate} Hz -> 16 kHz PCM).`);
+        this.callbacks?.onLog(`Микрофон активен (AudioWorklet ${inputRate} Hz -> 16 kHz).`);
         return;
       } catch {
-        this.callbacks?.onLog('AudioWorklet недостъпен, превключване към ScriptProcessor fallback.');
+        this.callbacks?.onLog('AudioWorklet недостъпен, ползвам ScriptProcessor.');
       }
     }
 
-    // Fallback for older iOS WKWebView / Bluefy builds without AudioWorklet support.
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     processor.onaudioprocess = (ev) => {
       const channel = ev.inputBuffer.getChannelData(0);
@@ -210,16 +199,15 @@ export class GeminiLiveBridge {
     src.connect(processor);
     processor.connect(sink);
     this.scriptNode = processor;
-    this.callbacks?.onLog(`Микрофон активен чрез ScriptProcessor (${inputRate} Hz -> 16 kHz PCM).`);
+    this.callbacks?.onLog(`Микрофон активен (ScriptProcessor ${inputRate} Hz -> 16 kHz).`);
   }
 
   private handleMicFloatFrame(samples: Float32Array, inputRate: number): void {
-    if (!this.session || this.muted) return;
+    if (!this.session) return;
     const downsampled = downsampleTo16k(samples, inputRate);
     for (let i = 0; i < downsampled.length; i++) {
       this.pcmChunkAccumulator.push(downsampled[i]);
     }
-    // Send ~100ms chunks (1600 samples at 16 kHz = 3200 bytes PCM16 LE).
     while (this.pcmChunkAccumulator.length >= 1600) {
       const batch = this.pcmChunkAccumulator.splice(0, 1600);
       const pcmBytes = int16ArrayToBytes(batch);
@@ -238,7 +226,16 @@ export class GeminiLiveBridge {
 
   private handleServerMessage(msg: LiveServerMessage): void {
     if (msg.goAway) {
-      this.callbacks?.onLog(`Gemini GoAway (${msg.goAway.timeLeft ?? 'скоро'}): рестартирай сесията при прекъсване.`);
+      this.callbacks?.onLog(`Gemini GoAway (${msg.goAway.timeLeft ?? 'скоро'}).`);
+    }
+
+    // Native Gemini 4 Live tool call: model asked to look through the glasses camera!
+    if (msg.toolCall?.functionCalls?.length) {
+      for (const call of msg.toolCall.functionCalls) {
+        if (call.name === 'take_glasses_photo') {
+          void this.handleTakePhotoToolCall(call.id, call.name);
+        }
+      }
     }
 
     const sc = msg.serverContent;
@@ -246,9 +243,9 @@ export class GeminiLiveBridge {
 
     if (sc.interrupted) {
       this.clearPlaybackQueue();
+      this.callbacks?.onGeminiTurnComplete();
     }
 
-    // Process ALL parts in each model turn event.
     if (sc.modelTurn?.parts) {
       for (const part of sc.modelTurn.parts) {
         if (part.inlineData?.data) {
@@ -257,12 +254,96 @@ export class GeminiLiveBridge {
       }
     }
 
+    // Real-time speech keyword detection ("виждаш", "виж", "погледни", etc.) to snap immediately.
     if (sc.inputTranscription?.text) {
-      this.callbacks?.onTranscript('user', sc.inputTranscription.text);
+      this.rollingUserTranscript = (this.rollingUserTranscript + sc.inputTranscription.text).slice(-120);
+      const now = Date.now();
+      if (
+        now - this.lastKeywordCaptureAt >= AUTO_CAPTURE_COOLDOWN_MS &&
+        shouldAutoCaptureFromSpeech(this.rollingUserTranscript)
+      ) {
+        this.lastKeywordCaptureAt = now;
+        this.rollingUserTranscript = '';
+        this.callbacks?.onLog('Засечена ключова дума за зрение — снимам от очилата!');
+        void this.triggerKeywordPhoto();
+      }
     }
 
     if (sc.outputTranscription?.text) {
-      this.callbacks?.onTranscript('gemini', sc.outputTranscription.text);
+      this.callbacks?.onGeminiSpeechChunk(sc.outputTranscription.text);
+    }
+
+    if (sc.turnComplete) {
+      this.rollingUserTranscript = '';
+      this.callbacks?.onGeminiTurnComplete();
+    }
+  }
+
+  private async triggerKeywordPhoto(): Promise<void> {
+    if (!this.callbacks || !this.session) return;
+    try {
+      const jpeg = await this.callbacks.onCapturePhotoRequested('keyword');
+      if (jpeg && this.session) {
+        this.session.sendRealtimeInput({
+          video: { data: bytesToBase64(jpeg), mimeType: 'image/jpeg' },
+        });
+        this.callbacks.onLog(`Пратена авто-снимка към Gemini Live (${jpeg.length}B).`);
+      }
+    } catch (err) {
+      this.callbacks.onLog(`Авто-снимка грешка: ${String(err)}`);
+    }
+  }
+
+  private async handleTakePhotoToolCall(callId: string | undefined, name: string): Promise<void> {
+    if (!this.callbacks || !this.session) return;
+    this.callbacks.onLog('Gemini поиска снимка чрез take_glasses_photo...');
+    try {
+      const jpeg = await this.callbacks.onCapturePhotoRequested('tool');
+      if (!this.session) return;
+      if (jpeg) {
+        this.session.sendRealtimeInput({
+          video: { data: bytesToBase64(jpeg), mimeType: 'image/jpeg' },
+        });
+        this.session.sendToolResponse({
+          functionResponses: [
+            {
+              id: callId,
+              name,
+              response: {
+                status: 'ok',
+                message: 'Снимката от очилата току-що е изпратена. Опиши на глас какво виждаш.',
+              },
+            },
+          ],
+        });
+      } else {
+        this.session.sendToolResponse({
+          functionResponses: [
+            {
+              id: callId,
+              name,
+              response: {
+                status: 'unavailable',
+                message: 'Очилата не са свързани по Bluetooth или снимката не успя.',
+              },
+            },
+          ],
+        });
+      }
+    } catch (err) {
+      if (!this.session) return;
+      this.session.sendToolResponse({
+        functionResponses: [
+          {
+            id: callId,
+            name,
+            response: {
+              status: 'error',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          },
+        ],
+      });
     }
   }
 
@@ -326,6 +407,7 @@ export class GeminiLiveBridge {
     this.clearPlaybackQueue();
     this.session = null;
     this.pcmChunkAccumulator = [];
+    this.rollingUserTranscript = '';
 
     if (this.workletNode) {
       this.workletNode.disconnect();
@@ -369,12 +451,18 @@ export async function fetchLiveEphemeralToken(appPin: string): Promise<string> {
   return data.token;
 }
 
-export async function askGeminiVision(
+export interface VisionSpeechResponse {
+  text: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+}
+
+export async function askGeminiVisionWithSpeech(
   appPin: string,
   jpegBytes: Uint8Array,
-  prompt: string,
+  voice: string,
   systemInstruction: string
-): Promise<string> {
+): Promise<VisionSpeechResponse> {
   const res = await fetch('/api/vision', {
     method: 'POST',
     headers: {
@@ -383,15 +471,21 @@ export async function askGeminiVision(
     },
     body: JSON.stringify({
       imageBase64: bytesToBase64(jpegBytes),
-      prompt: prompt || 'Какво виждаш на тази снимка? Отговори кратко.',
+      prompt: 'Опиши кратко на глас какво виждаш на тази снимка от очилата.',
       systemInstruction: systemInstruction || DEFAULT_SYSTEM_INSTRUCTION,
+      voice,
+      speak: true,
     }),
   });
-  const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+  const data = (await res.json().catch(() => ({}))) as VisionSpeechResponse & { error?: string };
   if (!res.ok) {
     throw new Error(data.error || `Грешка от сървъра (${res.status}).`);
   }
-  return data.text || 'Няма текстов отговор от Gemini.';
+  return {
+    text: data.text || 'Не успях да разчета снимката.',
+    audioBase64: data.audioBase64,
+    audioMimeType: data.audioMimeType,
+  };
 }
 
 function downsampleTo16k(input: Float32Array, inputRate: number): number[] {

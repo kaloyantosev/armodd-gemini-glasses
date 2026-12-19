@@ -287,6 +287,14 @@ export function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+// Bulgarian + English spoken cues that should automatically snap a photo from the glasses in AI Mode.
+const VISION_TRIGGER_RE =
+  /(?:^|[^\p{L}])(виждаш|виждате|видиш|виж(?=[^\p{L}]|$)|погледн\p{L}*|гледаш|снимай\p{L}*|снимка|камера|прочети\p{L}*|какво е това|what do you see|look at|take a photo)/iu;
+
+export function shouldAutoCaptureFromSpeech(transcript: string): boolean {
+  return VISION_TRIGGER_RE.test(transcript);
+}
+
 export class PacketReassembler {
   private buffer = new Uint8Array(0);
 

@@ -17,6 +17,7 @@ import {
   parsePacket,
   parseThumbnailChunk,
   parseWifiTransferPayload,
+  shouldAutoCaptureFromSpeech,
 } from './protocol.ts';
 
 test('crc16Modbus matches standard check vector "123456789"', () => {
@@ -115,6 +116,16 @@ test('multi-chunk 0xFD thumbnail request and chunk parsing', () => {
   combined.set(c0.data, 0);
   combined.set(c1.data, c0.data.length);
   assert.deepEqual([...combined], [0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0xff, 0xd9]);
+});
+
+test('shouldAutoCaptureFromSpeech detects Bulgarian and English vision keywords', () => {
+  assert.equal(shouldAutoCaptureFromSpeech('Какво виждаш пред мен?'), true);
+  assert.equal(shouldAutoCaptureFromSpeech('Я виж това'), true);
+  assert.equal(shouldAutoCaptureFromSpeech('Погледни етикета и прочети'), true);
+  assert.equal(shouldAutoCaptureFromSpeech('Снимай това'), true);
+  assert.equal(shouldAutoCaptureFromSpeech('What do you see?'), true);
+  assert.equal(shouldAutoCaptureFromSpeech('Колко е часът в София?'), false);
+  assert.equal(shouldAutoCaptureFromSpeech('Движението е спокойно'), false);
 });
 
 test('parseWifiTransferPayload extracts SSID and password', () => {

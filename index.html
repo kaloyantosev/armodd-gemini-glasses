@@ -10,131 +10,71 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="/manifest.json" />
-    <title>ARMODD × Gemini Live</title>
+    <title>ARMODD × Gemini</title>
   </head>
   <body>
     <main class="app">
       <header class="topbar">
-        <div>
-          <h1>ARMODD × Gemini</h1>
-          <p class="subtitle">HeyCyan BLE + Gemini 4 Live</p>
-        </div>
+        <h1>ARMODD × Gemini</h1>
         <div class="badges">
           <span id="ble-badge" class="badge off">BLE: Изкл.</span>
           <span id="battery-badge" class="badge hidden">--%</span>
-          <span id="live-badge" class="badge off">AI: Изкл.</span>
+          <span id="ai-badge" class="badge off">AI: Изкл.</span>
         </div>
       </header>
 
       <section id="bluefy-banner" class="card warn hidden">
-        <strong>Отвори в Bluefy (App Store) за Bluetooth контрол.</strong>
-        <p>Safari на iOS блокира Web Bluetooth. В Safari работи само гласовият Gemini Live през Bluetooth аудио.</p>
-        <button id="copy-url-btn" class="btn secondary small" type="button">Копирай линка за Bluefy</button>
+        <strong>Отвори сайта в Bluefy (App Store) за очилата.</strong>
+        <button id="copy-url-btn" class="btn secondary small" type="button">Копирай линка</button>
       </section>
 
-      <section class="card">
+      <section class="card controls">
+        <button id="ai-mode-btn" class="btn accent hero" type="button">
+          ⚡ AI Mode
+        </button>
+
+        <div class="row">
+          <button id="photo-btn" class="btn primary" type="button">📷 Снимка</button>
+          <button id="video-btn" class="btn secondary" type="button">🎥 Видео</button>
+        </div>
+
+        <p id="status-line" class="status-line">Готов. Натисни AI Mode или Снимка.</p>
+      </section>
+
+      <section class="card history-card">
+        <div class="section-head">
+          <h2>Хронология</h2>
+          <button id="clear-history-btn" class="btn ghost small" type="button">Изчисти</button>
+        </div>
+        <div id="history-list" class="history-list">
+          <p class="empty">Тук ще се записва какво е казал Gemini.</p>
+        </div>
+      </section>
+
+      <section class="card footer-card">
         <details id="settings-details" open>
-          <summary>Настройки (PIN достъп)</summary>
+          <summary>Настройки (PIN и глас)</summary>
           <div class="field">
-            <label for="pin-input">Личен PIN (`APP_PIN` от Vercel — ключът стои само на сървъра)</label>
+            <label for="pin-input">PIN код (`APP_PIN` от Vercel)</label>
             <div class="row">
               <input
                 id="pin-input"
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="Въведи твоя APP_PIN..."
+                placeholder="Въведи PIN..."
               />
               <button id="save-pin-btn" class="btn primary small" type="button">Запази</button>
             </div>
-            <p class="hint">
-              Истинският Gemini API ключ не напуска Vercel. За Live режим се издава 1-минутен еднократен token.
-            </p>
-          </div>
-          <div class="row two-col">
-            <div class="field">
-              <label for="voice-select">Глас (за Live)</label>
-              <select id="voice-select"></select>
-            </div>
-            <div class="field">
-              <label for="auto-btn-toggle">AI бутон на очилата</label>
-              <label class="toggle">
-                <input id="auto-btn-toggle" type="checkbox" checked />
-                <span>Авто снимка → Gemini</span>
-              </label>
-            </div>
           </div>
           <div class="field">
-            <label class="toggle">
-              <input id="silent-reply-toggle" type="checkbox" checked />
-              <span>Отговор само като текст в app-а (без глас от очилата)</span>
-            </label>
-          </div>
-          <div class="field">
-            <label for="sys-prompt-input">Инструкции за Gemini</label>
-            <textarea id="sys-prompt-input" rows="2"></textarea>
+            <label for="voice-select">Глас на Gemini</label>
+            <select id="voice-select"></select>
           </div>
         </details>
-      </section>
 
-      <section class="card controls">
-        <button id="ai-mode-btn" class="btn accent" type="button">
-          ⚡ Включи AI режим (Очила + Gemini)
-        </button>
-
-        <div class="row">
-          <button id="ble-btn" class="btn primary small" type="button">Свържи BLE</button>
-          <button id="live-btn" class="btn secondary small" type="button">Gemini Live Глас</button>
-          <button id="mute-btn" class="btn secondary small hidden" type="button">Заглуши</button>
-        </div>
-
-        <button id="ai-photo-btn" class="btn primary" type="button" disabled>
-          Снимай от очилата → Gemini
-        </button>
-
-        <div class="quick-grid">
-          <button id="photo-btn" class="btn ghost" type="button" disabled>Снимка</button>
-          <button id="video-start-btn" class="btn ghost" type="button" disabled>Видео ▶</button>
-          <button id="video-stop-btn" class="btn ghost" type="button" disabled>Видео ⏹</button>
-          <button id="find-btn" class="btn ghost" type="button" disabled>Намери</button>
-          <button id="batt-btn" class="btn ghost" type="button" disabled>Батерия</button>
-          <label class="btn ghost file-btn">
-            Тест снимка
-            <input id="fallback-photo-input" type="file" accept="image/*" capture="environment" hidden />
-          </label>
-        </div>
-      </section>
-
-      <section id="photo-card" class="card hidden">
-        <div class="section-head">
-          <h2>Последна снимка</h2>
-          <span id="photo-meta" class="hint"></span>
-        </div>
-        <img id="preview-img" alt="Последна снимка от очилата" />
-      </section>
-
-      <section class="card">
-        <div class="section-head">
-          <h2>Разговор с Gemini</h2>
-          <button id="clear-chat-btn" class="btn ghost small" type="button">Изчисти</button>
-        </div>
-        <div id="transcript" class="transcript">
-          <p class="empty">Свържи очилата и стартирай Gemini Live или снимай.</p>
-        </div>
-        <form id="text-form" class="row">
-          <input
-            id="text-input"
-            type="text"
-            placeholder="Напиши въпрос към Gemini (или говори)..."
-            autocomplete="off"
-          />
-          <button class="btn primary small" type="submit">Прати</button>
-        </form>
-      </section>
-
-      <section class="card">
         <details>
-          <summary>BLE Диагностика (лог)</summary>
+          <summary>BLE Диагностика</summary>
           <pre id="ble-log" class="log"></pre>
           <button id="copy-log-btn" class="btn ghost small" type="button">Копирай лога</button>
         </details>
