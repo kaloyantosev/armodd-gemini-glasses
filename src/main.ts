@@ -24,6 +24,7 @@ const aiBadge = $<HTMLSpanElement>('ai-badge');
 const bluefyBanner = $<HTMLElement>('bluefy-banner');
 const copyUrlBtn = $<HTMLButtonElement>('copy-url-btn');
 
+const bleBtn = $<HTMLButtonElement>('ble-btn');
 const aiModeBtn = $<HTMLButtonElement>('ai-mode-btn');
 const photoBtn = $<HTMLButtonElement>('photo-btn');
 const videoBtn = $<HTMLButtonElement>('video-btn');
@@ -162,6 +163,10 @@ async function playSpokenAudio(audioBase64: string | undefined, fallbackText: st
 }
 
 function updateButtons(): void {
+  bleBtn.textContent = ble.connected ? '🔌 Разкачи Bluetooth' : '🔵 Свържи Bluetooth';
+  bleBtn.className = `btn ${ble.connected ? 'danger' : 'secondary'}`;
+  bleBtn.disabled = !isWebBluetoothAvailable();
+
   const aiOn = live.isActive;
   aiModeBtn.textContent = aiOn ? '⏹ Спри AI Mode' : '⚡ AI Mode';
   aiModeBtn.className = `btn hero ${aiOn ? 'danger' : 'accent'}`;
@@ -363,6 +368,27 @@ if (!isWebBluetoothAvailable()) {
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────
+
+bleBtn.addEventListener('click', async () => {
+  if (ble.connected) {
+    ble.disconnect();
+    setStatus('Очилата са разкачени.');
+    return;
+  }
+  bleBtn.disabled = true;
+  bleBtn.textContent = 'Свързване...';
+  setStatus('Търсене на очилата по Bluetooth...');
+  try {
+    await ble.connect();
+    setStatus('Очилата са свързани. Натисни AI Mode или Снимка.');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendLog(`BLE грешка: ${msg}`);
+    setStatus(`BLE грешка: ${msg}`);
+  } finally {
+    updateButtons();
+  }
+});
 
 aiModeBtn.addEventListener('click', () => {
   if (live.isActive) {
