@@ -4,8 +4,10 @@ import {
   DEFAULT_SYSTEM_INSTRUCTION,
   GeminiLiveBridge,
   PRESET_VOICES,
+  type WeatherContext,
   askGeminiVisionWithSpeech,
   fetchLiveEphemeralToken,
+  fetchWeatherByCoords,
 } from './gemini';
 import { base64ToBytes } from './protocol';
 
@@ -18,6 +20,7 @@ const $ = <T extends HTMLElement>(id: string): T => {
   return el as T;
 };
 
+const locBadge = $<HTMLButtonElement>('loc-badge');
 const bleBadge = $<HTMLSpanElement>('ble-badge');
 const battBadge = $<HTMLSpanElement>('battery-badge');
 const aiBadge = $<HTMLSpanElement>('ai-badge');
@@ -45,6 +48,49 @@ let inFlightCapture: Promise<Uint8Array | null> | null = null;
 let activeHistoryTextEl: HTMLDivElement | null = null;
 let speechCtx: AudioContext | null = null;
 let currentSpeechSource: AudioBufferSourceNode | null = null;
+let cachedWeather: WeatherContext | null = null;
+let cachedWeatherAt = 0;
+
+function requestBrowserCoords(timeoutMs = 5000): Promise<{ lat: number; lon: number }> {
+  return new Promise((resolve, reject) => {
+    if (!('geolocation' in navigator)) {
+      reject(new Error('Браузърът не поддържа геолокация.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+      (err) => reject(new Error(err.message || 'Отказан достъп до локация.')),
+      { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 5 * 60 * 1000 }
+    );
+  });
+}
+
+async function ensureWeatherContext(forceRefresh = false): Promise<WeatherContext | null> {
+  const freshEnough = cachedWeather && Date.now() - cachedWeatherAt < 10 * 60 * 1000;
+  if (!forceRefresh && freshEnough) return cachedWeather;
+
+  const pin = pinInput.value.trim();
+  if (!pin) return null;
+
+  locBadge.textContent = '📍 ...';
+  locBadge.className = 'badge badge-btn busy';
+  try {
+    const { lat, lon } = await requestBrowserCoords(5000);
+    const weather = await fetchWeatherByCoords(pin, lat, lon);
+    cachedWeather = weather;
+    cachedWeatherAt = Date.now();
+    locBadge.textContent = `📍 ${weather.city} · ${weather.tempC}°C`;
+    locBadge.className = 'badge badge-btn on';
+    appendLog(`Локация/време: ${weather.summary}`);
+    return weather;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendLog(`Локация недостъпна: ${msg}`);
+    locBadge.textContent = '📍 Локация';
+    locBadge.className = 'badge badge-btn off';
+    return cachedWeather;
+  }
+}
 
 function setStatus(text: string): void {
   statusLine.textContent = text;
@@ -277,7 +323,7 @@ async function handlePhotoFlow(hardwareAlreadySnapped = false): Promise<void> {
   }
 }
 
-async function startAiMode(): Promise<void> {
+async function startAiMode(preUnlockedCtx?: AudioContext | null): Promise<void> {
   if (live.isActive) return;
   aiModeBtn.disabled = true;
   try {
@@ -287,21 +333,26 @@ async function startAiMode(): Promise<void> {
       await ble.connect();
     }
 
-    setStatus('Стартиране на Gemini AI Mode...');
+    setStatus('Зареждам локация и време...');
     aiBadge.textContent = 'AI: Свързва...';
     aiBadge.className = 'badge busy';
 
-    const ephemeralToken = await fetchLiveEphemeralToken(appPin);
+    const [ephemeralToken, weather] = await Promise.all([
+      fetchLiveEphemeralToken(appPin),
+      ensureWeatherContext(false),
+    ]);
     await live.start({
       ephemeralToken,
       voice: voiceSelect.value,
       systemInstruction: DEFAULT_SYSTEM_INSTRUCTION,
+      weatherSummary: weather?.summary,
+      audioCtx: preUnlockedCtx,
       onLog: appendLog,
       onStatus: (state, detail) => {
         if (state === 'live') {
           aiBadge.textContent = 'AI: Live';
           aiBadge.className = 'badge on';
-          setStatus('AI Mode активен — кажи „Какво виждаш?“ за авто-снимка.');
+          setStatus('AI Mode активен — кажи „Какво виждаш?“ или питай за времето.');
         } else if (state === 'connecting') {
           aiBadge.textContent = 'AI: Свързва...';
           aiBadge.className = 'badge busy';
@@ -329,6 +380,7 @@ async function startAiMode(): Promise<void> {
         }
         return jpeg;
       },
+      onWeatherRequested: async () => ensureWeatherContext(true),
       onSpeakingChange: (speaking) => {
         void ble.notifyAiSpeaking(speaking);
       },
@@ -369,6 +421,17 @@ if (!isWebBluetoothAvailable()) {
 
 // ── Events ────────────────────────────────────────────────────────────────────
 
+locBadge.addEventListener('click', () => {
+  if (!pinInput.value.trim()) {
+    settingsDetails.open = true;
+    setStatus('Първо въведи PIN, после натисни Локация.');
+    return;
+  }
+  void ensureWeatherContext(true).then((w) => {
+    if (w) setStatus(w.summary);
+  });
+});
+
 bleBtn.addEventListener('click', async () => {
   if (ble.connected) {
     ble.disconnect();
@@ -396,7 +459,15 @@ aiModeBtn.addEventListener('click', () => {
     updateButtons();
     return;
   }
-  void startAiMode();
+  // Unlock AudioContext synchronously on tap before BLE/GPS prompts so iOS never blocks speech.
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const unlocked = AudioCtx ? new AudioCtx() : null;
+  if (unlocked && unlocked.state === 'suspended') {
+    void unlocked.resume();
+  }
+  void startAiMode(unlocked);
 });
 
 photoBtn.addEventListener('click', () => {

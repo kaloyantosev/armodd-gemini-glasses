@@ -1,5 +1,5 @@
-// Official @google/genai wrapper for Gemini 4 Live (voice + auto-vision tools) and spoken photo replies.
-import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+// Official @google/genai wrapper for Gemini 4 Live (blocking photo & weather tools) and spoken photo replies.
+import { Behavior, GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import { base64ToBytes, bytesToBase64, shouldAutoCaptureFromSpeech } from './protocol';
 
 export const LIVE_MODEL = 'gemini-4-live';
@@ -9,18 +9,37 @@ export const PRESET_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede'] as co
 export type PresetVoice = (typeof PRESET_VOICES)[number];
 
 export const DEFAULT_SYSTEM_INSTRUCTION =
-  'Ти си гласов AI асистент в умни очила. Отговаряй кратко, ясно и директно на езика на потребителя (по подразбиране български). Винаги когато потребителят пита какво виждаш, каже „виждаш“, „виж“, „погледни“, „прочети“, „снимай“ или пита за нещо пред себе си, ВЕДНАГА извикай функцията take_glasses_photo, за да видиш реална снимка от очилата, и след това отговори на глас кратко в 1–3 изречения.';
+  'Ти си гласов AI асистент в умни очила. Отговаряй кратко, ясно и директно на езика на потребителя (по подразбиране български). ' +
+  'КРИТИЧНО ПРАВИЛО ЗА КАМЕРАТА: НИКОГА не отговаряй веднага на въпроси какво виждаш, какво има пред потребителя, какво пише или какво държи, преди да си получил нова снимка. ' +
+  'Щом чуеш думи като „виждаш“, „виж“, „погледни“, „снимай“, „прочети“, „камера“, „какво е това“, „see“, „look“, ВЕДНАГА извикай take_glasses_photo без да говориш преди това и изчакай снимката да пристигне. ' +
+  'Никога не казвай, че нямаш камера, и не гадай. ' +
+  'За въпроси за времето или къде се намира потребителят използвай предоставената локация/време или извикай get_weather.';
 
 const AUTO_CAPTURE_COOLDOWN_MS = 6000;
+
+export interface WeatherContext {
+  city: string;
+  country: string;
+  timezone: string;
+  tempC: number;
+  feelsLikeC: number;
+  humidityPct: number;
+  windKmh: number;
+  condition: string;
+  summary: string;
+}
 
 export interface LiveSessionOptions {
   ephemeralToken: string;
   voice: string;
   systemInstruction: string;
+  weatherSummary?: string;
+  audioCtx?: AudioContext | null;
   onStatus: (state: 'connecting' | 'live' | 'closed', detail?: string) => void;
   onGeminiSpeechChunk: (text: string) => void;
   onGeminiTurnComplete: () => void;
   onCapturePhotoRequested: (reason: 'tool' | 'keyword') => Promise<Uint8Array | null>;
+  onWeatherRequested: () => Promise<WeatherContext | null>;
   onSpeakingChange?: (speaking: boolean) => void;
   onLog: (msg: string) => void;
 }
@@ -44,6 +63,8 @@ export class GeminiLiveBridge {
 
   private rollingUserTranscript = '';
   private lastKeywordCaptureAt = 0;
+  private waitingForKeywordPhoto = false;
+  private toolHandledCurrentCapture = false;
 
   public get isActive(): boolean {
     return this.session !== null;
@@ -57,16 +78,17 @@ export class GeminiLiveBridge {
     this.pcmChunkAccumulator = [];
     this.rollingUserTranscript = '';
     this.lastKeywordCaptureAt = 0;
+    this.waitingForKeywordPhoto = false;
+    this.toolHandledCurrentCapture = false;
     opts.onStatus('connecting', 'Свързване с Gemini 4 Live...');
 
-    // Create & unlock AudioContext synchronously inside user gesture (required on iOS).
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
       throw new Error('Браузърът не поддържа Web Audio API.');
     }
-    const ctx = new AudioCtx();
+    const ctx = opts.audioCtx && opts.audioCtx.state !== 'closed' ? opts.audioCtx : new AudioCtx();
     this.audioCtx = ctx;
     if (ctx.state === 'suspended') {
       await ctx.resume();
@@ -90,6 +112,8 @@ export class GeminiLiveBridge {
       httpOptions: { apiVersion: 'v1beta' },
     });
 
+    const fullInstruction = buildLiveSystemInstruction(opts.systemInstruction, opts.weatherSummary);
+
     const session = await ai.live.connect({
       model: LIVE_MODEL,
       config: {
@@ -102,15 +126,22 @@ export class GeminiLiveBridge {
           },
         },
         systemInstruction: {
-          parts: [{ text: opts.systemInstruction || DEFAULT_SYSTEM_INSTRUCTION }],
+          parts: [{ text: fullInstruction }],
         },
         tools: [
           {
             functionDeclarations: [
               {
                 name: 'take_glasses_photo',
+                behavior: Behavior.BLOCKING,
                 description:
-                  'Capture a photo from the user smart glasses camera right now. Call this immediately whenever the user asks what you see, asks you to look, read text, identify an object, or says words like виждаш, виж, погледни, снимай, прочети, камера, see, look.',
+                  'Capture a live photo from the smart glasses camera and wait until the image arrives before speaking. MUST be called before answering any question about what you see, objects, text, or words like виждаш, виж, погледни, снимай, прочети, камера, see, look.',
+              },
+              {
+                name: 'get_weather',
+                behavior: Behavior.BLOCKING,
+                description:
+                  'Get the user current GPS city, local time, current temperature, weather conditions, and forecast for today and tomorrow.',
               },
             ],
           },
@@ -159,7 +190,10 @@ export class GeminiLiveBridge {
       video: { data: bytesToBase64(jpegBytes), mimeType: 'image/jpeg' },
     });
     if (prompt && prompt.trim()) {
-      this.session.sendRealtimeInput({ text: prompt.trim() });
+      this.session.sendClientContent({
+        turns: [{ role: 'user', parts: [{ text: prompt.trim() }] }],
+        turnComplete: true,
+      });
     }
   }
 
@@ -229,11 +263,14 @@ export class GeminiLiveBridge {
       this.callbacks?.onLog(`Gemini GoAway (${msg.goAway.timeLeft ?? 'скоро'}).`);
     }
 
-    // Native Gemini 4 Live tool call: model asked to look through the glasses camera!
     if (msg.toolCall?.functionCalls?.length) {
       for (const call of msg.toolCall.functionCalls) {
         if (call.name === 'take_glasses_photo') {
+          this.toolHandledCurrentCapture = true;
+          this.waitingForKeywordPhoto = false;
           void this.handleTakePhotoToolCall(call.id, call.name);
+        } else if (call.name === 'get_weather') {
+          void this.handleWeatherToolCall(call.id, call.name);
         }
       }
     }
@@ -246,7 +283,11 @@ export class GeminiLiveBridge {
       this.callbacks?.onGeminiTurnComplete();
     }
 
-    if (sc.modelTurn?.parts) {
+    // While waiting for a keyword-triggered BLE photo, suppress premature audio/text replies
+    // until the actual photo lands and interrupts the turn.
+    const suppressPremature = this.waitingForKeywordPhoto && !this.toolHandledCurrentCapture;
+
+    if (sc.modelTurn?.parts && !suppressPremature) {
       for (const part of sc.modelTurn.parts) {
         if (part.inlineData?.data) {
           this.enqueuePcm24k(base64ToBytes(part.inlineData.data));
@@ -254,7 +295,6 @@ export class GeminiLiveBridge {
       }
     }
 
-    // Real-time speech keyword detection ("виждаш", "виж", "погледни", etc.) to snap immediately.
     if (sc.inputTranscription?.text) {
       this.rollingUserTranscript = (this.rollingUserTranscript + sc.inputTranscription.text).slice(-120);
       const now = Date.now();
@@ -264,39 +304,71 @@ export class GeminiLiveBridge {
       ) {
         this.lastKeywordCaptureAt = now;
         this.rollingUserTranscript = '';
-        this.callbacks?.onLog('Засечена ключова дума за зрение — снимам от очилата!');
+        this.toolHandledCurrentCapture = false;
+        this.waitingForKeywordPhoto = true;
+        this.clearPlaybackQueue();
+        this.callbacks?.onLog('Засечена ключова дума за зрение — задържам отговора до снимката...');
         void this.triggerKeywordPhoto();
       }
     }
 
-    if (sc.outputTranscription?.text) {
+    if (sc.outputTranscription?.text && !suppressPremature) {
       this.callbacks?.onGeminiSpeechChunk(sc.outputTranscription.text);
     }
 
-    if (sc.turnComplete) {
+    if (sc.turnComplete && !suppressPremature) {
       this.rollingUserTranscript = '';
       this.callbacks?.onGeminiTurnComplete();
     }
   }
 
   private async triggerKeywordPhoto(): Promise<void> {
-    if (!this.callbacks || !this.session) return;
+    if (!this.callbacks || !this.session) {
+      this.waitingForKeywordPhoto = false;
+      return;
+    }
     try {
       const jpeg = await this.callbacks.onCapturePhotoRequested('keyword');
-      if (jpeg && this.session) {
+      if (!this.session) return;
+
+      // If Gemini already invoked the BLOCKING tool call, let handleTakePhotoToolCall deliver it once.
+      if (this.toolHandledCurrentCapture) {
+        return;
+      }
+
+      this.waitingForKeywordPhoto = false;
+      this.clearPlaybackQueue();
+      if (jpeg) {
         this.session.sendRealtimeInput({
           video: { data: bytesToBase64(jpeg), mimeType: 'image/jpeg' },
         });
-        this.callbacks.onLog(`Пратена авто-снимка към Gemini Live (${jpeg.length}B).`);
+        await waitMs(150);
+        if (!this.session) return;
+        // Unconditionally interrupts any premature turn and forces Gemini to describe the fresh photo.
+        this.session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: 'Току-що пристигна снимката от очилата за въпроса ми. Разгледай я и отговори кратко на глас.',
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
+        this.callbacks.onLog(`Снимката е пратена и отговорът е пуснат (${jpeg.length}B).`);
       }
     } catch (err) {
+      this.waitingForKeywordPhoto = false;
       this.callbacks.onLog(`Авто-снимка грешка: ${String(err)}`);
     }
   }
 
   private async handleTakePhotoToolCall(callId: string | undefined, name: string): Promise<void> {
     if (!this.callbacks || !this.session) return;
-    this.callbacks.onLog('Gemini поиска снимка чрез take_glasses_photo...');
+    this.callbacks.onLog('Gemini чака снимка (BLOCKING take_glasses_photo)...');
     try {
       const jpeg = await this.callbacks.onCapturePhotoRequested('tool');
       if (!this.session) return;
@@ -304,14 +376,16 @@ export class GeminiLiveBridge {
         this.session.sendRealtimeInput({
           video: { data: bytesToBase64(jpeg), mimeType: 'image/jpeg' },
         });
+        await waitMs(150);
+        if (!this.session) return;
         this.session.sendToolResponse({
           functionResponses: [
             {
               id: callId,
               name,
               response: {
-                status: 'ok',
-                message: 'Снимката от очилата току-що е изпратена. Опиши на глас какво виждаш.',
+                output:
+                  'Снимката от очилата току-що пристигна във видео потока. Сега я разгледай внимателно и отговори на глас на потребителя.',
               },
             },
           ],
@@ -323,8 +397,7 @@ export class GeminiLiveBridge {
               id: callId,
               name,
               response: {
-                status: 'unavailable',
-                message: 'Очилата не са свързани по Bluetooth или снимката не успя.',
+                error: 'Очилата не са свързани по Bluetooth или снимката не успя.',
               },
             },
           ],
@@ -338,9 +411,51 @@ export class GeminiLiveBridge {
             id: callId,
             name,
             response: {
-              status: 'error',
-              message: err instanceof Error ? err.message : String(err),
+              error: err instanceof Error ? err.message : String(err),
             },
+          },
+        ],
+      });
+    } finally {
+      this.waitingForKeywordPhoto = false;
+    }
+  }
+
+  private async handleWeatherToolCall(callId: string | undefined, name: string): Promise<void> {
+    if (!this.callbacks || !this.session) return;
+    this.callbacks.onLog('Gemini поиска локация и време (BLOCKING get_weather)...');
+    try {
+      const weather = await this.callbacks.onWeatherRequested();
+      if (!this.session) return;
+      if (weather) {
+        this.session.sendToolResponse({
+          functionResponses: [
+            {
+              id: callId,
+              name,
+              response: { output: weather.summary },
+            },
+          ],
+        });
+      } else {
+        this.session.sendToolResponse({
+          functionResponses: [
+            {
+              id: callId,
+              name,
+              response: { error: 'Локацията не е разрешена на телефона.' },
+            },
+          ],
+        });
+      }
+    } catch (err) {
+      if (!this.session) return;
+      this.session.sendToolResponse({
+        functionResponses: [
+          {
+            id: callId,
+            name,
+            response: { error: err instanceof Error ? err.message : String(err) },
           },
         ],
       });
@@ -408,6 +523,8 @@ export class GeminiLiveBridge {
     this.session = null;
     this.pcmChunkAccumulator = [];
     this.rollingUserTranscript = '';
+    this.waitingForKeywordPhoto = false;
+    this.toolHandledCurrentCapture = false;
 
     if (this.workletNode) {
       this.workletNode.disconnect();
@@ -439,6 +556,21 @@ export class GeminiLiveBridge {
   }
 }
 
+function buildLiveSystemInstruction(base: string, weatherSummary?: string): string {
+  const nowStr = new Date().toLocaleString('bg-BG', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const lines = [base || DEFAULT_SYSTEM_INSTRUCTION, `Текуща дата и час: ${nowStr}.`];
+  if (weatherSummary) {
+    lines.push(`Актуална локация и време на потребителя: ${weatherSummary}`);
+  }
+  return lines.join('\n');
+}
+
 export async function fetchLiveEphemeralToken(appPin: string): Promise<string> {
   const res = await fetch('/api/live-token', {
     method: 'POST',
@@ -449,6 +581,26 @@ export async function fetchLiveEphemeralToken(appPin: string): Promise<string> {
     throw new Error(data.error || `Грешка от сървъра (${res.status}).`);
   }
   return data.token;
+}
+
+export async function fetchWeatherByCoords(
+  appPin: string,
+  lat: number,
+  lon: number
+): Promise<WeatherContext> {
+  const res = await fetch('/api/weather', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-app-pin': appPin.trim(),
+    },
+    body: JSON.stringify({ lat, lon }),
+  });
+  const data = (await res.json().catch(() => ({}))) as WeatherContext & { error?: string };
+  if (!res.ok || !data.summary) {
+    throw new Error(data.error || `Грешка при времето (${res.status}).`);
+  }
+  return data;
 }
 
 export interface VisionSpeechResponse {
@@ -486,6 +638,10 @@ export async function askGeminiVisionWithSpeech(
     audioBase64: data.audioBase64,
     audioMimeType: data.audioMimeType,
   };
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function downsampleTo16k(input: Float32Array, inputRate: number): number[] {
